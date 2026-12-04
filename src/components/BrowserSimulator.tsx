@@ -50,6 +50,7 @@ interface FixtureBoardProps {
   orientation: 'w' | 'b';
   initialFen: string;
   highlightActive: boolean;
+  highlightNonce: number;
 }
 
 const SimulatedWebBoard: React.FC<FixtureBoardProps> = ({
@@ -58,6 +59,7 @@ const SimulatedWebBoard: React.FC<FixtureBoardProps> = ({
   orientation,
   initialFen,
   highlightActive,
+  highlightNonce,
 }) => {
   const { matrix, turn } = useMemo(() => {
     const c = new Chess();
@@ -120,7 +122,7 @@ const SimulatedWebBoard: React.FC<FixtureBoardProps> = ({
 
       {highlightActive && (
         <div
-          key={fen + String(highlightActive)}
+          key={highlightNonce}
           className="absolute inset-0 pointer-events-none border-[3px] border-[#1E40AF] bg-[#1E40AF]/10 animate-scan-ring"
         />
       )}
@@ -322,6 +324,7 @@ export const BrowserSimulator: React.FC<BrowserSimulatorProps> = ({
                 orientation={activeFixture.orientation}
                 initialFen={computedFixtureState.initialFen}
                 highlightActive={highlightVisible}
+                highlightNonce={scanHighlightNonce}
               />
 
               {/* White Player Row */}

@@ -1,11 +1,27 @@
 import type { ExtensionSettings, SavedPosition, WebpageFixture } from '../types/chess';
 import { STANDARD_START_FEN, buildMovesFromSan, formatPgn } from '../utils/chessHelpers';
 
+export const OS_STOCKFISH_PRESETS: Record<'macos' | 'linux' | 'windows', string> = {
+  macos: '/opt/homebrew/bin/stockfish',
+  linux: '/usr/games/stockfish',
+  windows: 'C:\\Stockfish\\stockfish-windows-x86-64-avx2.exe',
+};
+
+export function detectDefaultHostOs(): 'macos' | 'linux' | 'windows' {
+  if (typeof navigator === 'undefined') return 'linux';
+  const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+  if (ua.includes('win')) return 'windows';
+  if (ua.includes('mac')) return 'macos';
+  return 'linux';
+}
+
+const initialOs = detectDefaultHostOs();
+
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   extensionName: 'GambitLens',
   hostName: 'com.gambitlens.stockfish',
-  stockfishPath: '/opt/homebrew/bin/stockfish',
-  hostOs: 'macos',
+  stockfishPath: OS_STOCKFISH_PRESETS[initialOs],
+  hostOs: initialOs,
   extensionId: 'abcdefghijklmnopqrstuvwxyzabcdef',
   depth: 18,
   multiPv: 3,
@@ -15,12 +31,6 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   autoScan: false,
   soundEnabled: true,
   boardTheme: 'sage',
-};
-
-export const OS_STOCKFISH_PRESETS: Record<'macos' | 'linux' | 'windows', string> = {
-  macos: '/opt/homebrew/bin/stockfish',
-  linux: '/usr/games/stockfish',
-  windows: 'C:\\Stockfish\\stockfish-windows-x86-64-avx2.exe',
 };
 
 export const WEBPAGE_FIXTURES: WebpageFixture[] = [

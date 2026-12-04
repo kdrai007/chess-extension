@@ -112,8 +112,18 @@ function readMovesFromDom(root: HTMLElement): string[] {
   return [];
 }
 
+function inferCastlingRights(grid: (string | null)[][]): string {
+  let rights = '';
+  if (grid[7][4] === 'K' && grid[7][7] === 'R') rights += 'K';
+  if (grid[7][4] === 'K' && grid[7][0] === 'R') rights += 'Q';
+  if (grid[0][4] === 'k' && grid[0][7] === 'r') rights += 'k';
+  if (grid[0][4] === 'k' && grid[0][0] === 'r') rights += 'q';
+  return rights || '-';
+}
+
 function reconstructBoardFromPieces(boardEl: HTMLElement): {
   placement: string;
+  castling: string;
   pieceCount: number;
 } | null {
   const grid: (string | null)[][] = Array.from({ length: 8 }, () =>
@@ -168,7 +178,11 @@ function reconstructBoardFromPieces(boardEl: HTMLElement): {
   }
 
   if (pieceCount < 2) return null;
-  return { placement: matrixToPlacement(grid), pieceCount };
+  return {
+    placement: matrixToPlacement(grid),
+    castling: inferCastlingRights(grid),
+    pieceCount,
+  };
 }
 
 export function scanDomContainerForChess(
@@ -250,7 +264,7 @@ export function scanDomContainerForChess(
     // Reconstruct directly from square/piece DOM attributes
     const reconstructed = reconstructBoardFromPieces(boardEl);
     if (reconstructed) {
-      const fullFen = `${reconstructed.placement} ${turnAttr} - - 0 1`;
+      const fullFen = `${reconstructed.placement} ${turnAttr} ${reconstructed.castling} - 0 1`;
       try {
         const chess = new Chess(fullFen);
         const validFen = chess.fen();

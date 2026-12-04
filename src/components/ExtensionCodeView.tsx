@@ -19,7 +19,7 @@ export const ExtensionCodeView: React.FC<ExtensionCodeViewProps> = ({
   isExporting,
 }) => {
   const files = useMemo(() => generateExtensionBundle(settings), [settings]);
-  const [selectedPath, setSelectedPath] = useState<string>('extension/manifest.json');
+  const [selectedPath, setSelectedPath] = useState<string>('manifest.json');
 
   const activeFile = useMemo(
     () => files.find((f) => f.path === selectedPath) ?? files[0],

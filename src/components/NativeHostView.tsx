@@ -37,8 +37,8 @@ export const NativeHostView: React.FC<NativeHostViewProps> = ({
 
   const installCommand =
     settings.hostOs === 'windows'
-      ? 'native-host\\install_windows.bat'
-      : 'bash native-host/install_macos_linux.sh';
+      ? `native-host\\install_windows.bat ${settings.extensionId}`
+      : `bash native-host/install_macos_linux.sh ${settings.extensionId}`;
 
   const stockfishInstallCmd =
     settings.hostOs === 'macos'
@@ -185,10 +185,10 @@ export const NativeHostView: React.FC<NativeHostViewProps> = ({
               </span>
               <div className="space-y-1">
                 <p className="text-xs font-semibold text-[#0F172A]">
-                  Load the unpacked extension in Chrome
+                  Extract permanently &amp; load unpacked in Chrome
                 </p>
                 <p className="text-xs text-[#64748B] leading-relaxed">
-                  Unzip the downloaded package, open <code className="font-mono text-[#0F172A]">chrome://extensions</code>, enable Developer Mode, click <strong>Load unpacked</strong>, and select the <code className="font-mono text-[#0F172A]">extension/</code> directory.
+                  Extract the ZIP into a permanent folder in your home directory (e.g. <code className="font-mono text-[#0F172A]">~/gambitlens</code>, never <code className="font-mono text-[#0F172A]">/tmp</code>). Open <code className="font-mono text-[#0F172A]">chrome://extensions</code>, enable Developer Mode, click <strong>Load unpacked</strong>, and select that extracted folder containing <code className="font-mono text-[#0F172A]">manifest.json</code>.
                 </p>
               </div>
             </li>
@@ -202,7 +202,7 @@ export const NativeHostView: React.FC<NativeHostViewProps> = ({
                   Register the Native Messaging Host manifest
                 </p>
                 <p className="text-xs text-[#64748B]">
-                  Paste the 32-character Extension ID from Chrome into the field above, re-download (or edit the script), and run:
+                  Run inside the extracted folder with your 32-character Extension ID from Chrome (the script also fixes Linux file permissions automatically):
                 </p>
                 <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#F8F9FB] border border-[#E4E7EC] rounded font-mono text-xs text-[#334155]">
                   <span className="inline-flex items-center gap-2 truncate">
@@ -226,10 +226,10 @@ export const NativeHostView: React.FC<NativeHostViewProps> = ({
               </span>
               <div className="space-y-1">
                 <p className="text-xs font-semibold text-[#0F172A]">
-                  Open Side Panel &amp; Scan Any Webpage
+                  Reload &amp; Open Side Panel
                 </p>
                 <p className="text-xs text-[#64748B]">
-                  Click the {settings.extensionName} toolbar icon or press <code className="font-mono text-[#0F172A]">Alt+Shift+S</code> on Lichess, Chess.com, or any chess article to stream full-strength local Stockfish analysis.
+                  Click the reload icon on {settings.extensionName} in <code className="font-mono text-[#0F172A]">chrome://extensions</code>, open the Side Panel on Lichess or Chess.com, and click <strong>Test Native Host</strong> or press <code className="font-mono text-[#0F172A]">Alt+Shift+S</code>.
                 </p>
               </div>
             </li>

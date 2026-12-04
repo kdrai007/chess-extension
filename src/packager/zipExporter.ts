@@ -53,18 +53,30 @@ export async function downloadExtensionZip(settings: ExtensionSettings): Promise
   const zip = new JSZip();
   const files = generateExtensionBundle(settings);
 
+  // Explicit UNIX directory entries (0755) prevent Linux unzip tools from creating unreadable folders
+  zip.file('icons/', null, { dir: true, unixPermissions: '755' });
+  zip.file('native-host/', null, { dir: true, unixPermissions: '755' });
+
   for (const file of files) {
-    zip.file(file.path, file.content);
+    const isExecutable = file.path.endsWith('.sh') || file.path.endsWith('.py');
+    zip.file(file.path, file.content, {
+      unixPermissions: isExecutable ? '755' : '644',
+    });
   }
 
   // Generate crisp 16px, 48px, and 128px PNG icons required by manifest.json
   const sizes = [16, 48, 128];
   for (const sz of sizes) {
     const pngBlob = await renderExtensionIconPng(sz);
-    zip.file(`extension/icons/icon${sz}.png`, pngBlob);
+    zip.file(`icons/icon${sz}.png`, pngBlob, { unixPermissions: '644' });
   }
 
-  const archiveBlob = await zip.generateAsync({ type: 'blob' });
+  const archiveBlob = await zip.generateAsync({
+    type: 'blob',
+    platform: 'UNIX',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 },
+  });
   const slug =
     settings.extensionName
       .trim()

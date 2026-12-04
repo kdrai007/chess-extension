@@ -1,0 +1,8 @@
+{
+  "name": "GambitLens",
+  "description": "Chrome Side Panel chess scanner and native Stockfish UCI studio with webpage PGN extraction and one-click Manifest V3 extension packaging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

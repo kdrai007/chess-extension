@@ -1,8 +1,9 @@
-// GambitLens — Side Panel Controller (Native Stockfish UCI + Local Storage)
+// GambitLens — Interactive Side Panel Controller (Legal Moves, Board Editor, Book OCR & Native Stockfish UCI)
 const HOST_NAME = "com.gambitlens.stockfish";
 const DEFAULT_THREADS = 4;
 const DEFAULT_HASH = 256;
 const DEFAULT_MULTIPV = 3;
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
@@ -78,16 +79,37 @@ function buildPieceSvg(pieceChar) {
   );
 }
 
-let currentFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-let currentPgn = '[Event "GambitLens"]\n[Site "Chrome Side Panel"]\n\n*';
+let game = new window.GambitChess(START_FEN);
+let rootFen = START_FEN;
+let moveHistory = [];
+let plyIndex = 0;
+let scanMeta = { title: 'GambitLens', site: 'Chrome Side Panel', fromStartPos: true };
+
 let orientation = 'w';
 let analyzing = false;
+let selectedSquare = null;
+let dragFrom = null;
+let pendingPromotion = null;
+let editMode = false;
+let palettePiece = 'Q';
+
 let activeStockfishPath = "/home/kdrai/.local/bin/stockfish/stockfish-linux-x86-64-universal";
 let activeDepth = 18;
+let activeGeminiKey = '';
 const pvMap = new Map();
 
 const boardGridEl = document.getElementById('board-grid');
 const boardArrowsEl = document.getElementById('board-arrows');
+const promoPickerEl = document.getElementById('promo-picker');
+const turnBadgeEl = document.getElementById('turn-badge');
+const btnNavStart = document.getElementById('btn-nav-start');
+const btnNavPrev = document.getElementById('btn-nav-prev');
+const btnNavNext = document.getElementById('btn-nav-next');
+const btnNavEnd = document.getElementById('btn-nav-end');
+const btnEdit = document.getElementById('btn-edit');
+const editorPanelEl = document.getElementById('editor-panel');
+const piecePaletteEl = document.getElementById('piece-palette');
+const btnTurnToggle = document.getElementById('btn-turn-toggle');
 const pgnOut = document.getElementById('pgn-output');
 const fenOut = document.getElementById('fen-output');
 const pvList = document.getElementById('pv-list');
@@ -98,6 +120,56 @@ const savedList = document.getElementById('saved-list');
 const savedCount = document.getElementById('saved-count');
 const cfgPathInput = document.getElementById('cfg-stockfish-path');
 const cfgDepthInput = document.getElementById('cfg-depth');
+const cfgGeminiInput = document.getElementById('cfg-gemini-key');
+
+function currentFen() {
+  return game.fen();
+}
+
+function rebuildPgn() {
+  const today = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
+  const headers = [
+    '[Event "' + String(scanMeta.title || 'GambitLens').replace(/"/g, "'") + '"]',
+    '[Site "' + String(scanMeta.site || 'Chrome Side Panel').replace(/"/g, "'") + '"]',
+    '[Date "' + today + '"]',
+    '[White "White"]',
+    '[Black "Black"]',
+    '[Result "*"]',
+  ];
+
+  const isStdRoot = rootFen.split(' ')[0] === START_FEN.split(' ')[0] && rootFen.split(' ')[1] === 'w';
+  if (!isStdRoot) {
+    headers.push('[SetUp "1"]');
+    headers.push('[FEN "' + rootFen + '"]');
+  }
+
+  const activeMoves = moveHistory.slice(0, plyIndex);
+  if (activeMoves.length === 0) {
+    return headers.join('\n') + '\n\n*';
+  }
+
+  const startTurn = rootFen.split(' ')[1] === 'b' ? 'b' : 'w';
+  const startMoveNum = Math.max(1, Number(rootFen.split(' ')[5]) || 1);
+  const tokens = [];
+  let moveNum = startMoveNum;
+  let turn = startTurn;
+
+  for (let i = 0; i < activeMoves.length; i++) {
+    if (turn === 'w') {
+      tokens.push(moveNum + '. ' + activeMoves[i].san);
+      turn = 'b';
+    } else {
+      if (i === 0) {
+        tokens.push(moveNum + '... ' + activeMoves[i].san);
+      } else {
+        tokens.push(activeMoves[i].san);
+      }
+      turn = 'w';
+      moveNum++;
+    }
+  }
+  return headers.join('\n') + '\n\n' + tokens.join(' ') + ' *';
+}
 
 function squareCenter(square) {
   if (!/^[a-h][1-8]$/.test(square)) return null;
@@ -109,6 +181,10 @@ function squareCenter(square) {
 }
 
 function renderBoardArrows() {
+  if (editMode) {
+    boardArrowsEl.innerHTML = '';
+    return;
+  }
   const sorted = Array.from(pvMap.values()).sort((a, b) => a.multipv - b.multipv);
   const arrows = sorted
     .slice(0, DEFAULT_MULTIPV)
@@ -159,28 +235,157 @@ function renderBoardArrows() {
   boardArrowsEl.innerHTML = svgMarkup;
 }
 
-function renderBoard(fen) {
-  const placement = (fen.split(' ')[0] || '').split('/');
-  const grid = [];
-  for (let r = 0; r < 8; r++) {
-    const row = [];
-    for (const ch of (placement[r] || '8')) {
-      if (/\d/.test(ch)) {
-        for (let k = 0; k < Number(ch); k++) row.push('');
-      } else {
-        row.push(ch);
-      }
-    }
-    grid.push(row);
+function updateTurnAndNav() {
+  const legalCount = game.legalMoves().length;
+  const inCheck = game.inCheck();
+  if (editMode) {
+    turnBadgeEl.textContent = 'Editing · ' + (game.turn === 'w' ? 'White' : 'Black') + ' to move';
+  } else if (legalCount === 0) {
+    turnBadgeEl.textContent = inCheck
+      ? 'Checkmate · ' + (game.turn === 'w' ? 'Black' : 'White') + ' wins'
+      : 'Stalemate';
+  } else {
+    turnBadgeEl.textContent =
+      (game.turn === 'w' ? 'White to move' : 'Black to move') + (inCheck ? ' · Check' : '');
   }
+
+  btnTurnToggle.textContent = 'Turn: ' + (game.turn === 'w' ? 'White' : 'Black');
+  btnNavStart.disabled = plyIndex <= 0;
+  btnNavPrev.disabled = plyIndex <= 0;
+  btnNavNext.disabled = plyIndex >= moveHistory.length;
+  btnNavEnd.disabled = plyIndex >= moveHistory.length;
+}
+
+function showPromotionPicker(fromSq, toSq) {
+  pendingPromotion = { fromSq, toSq };
+  const isWhite = game.turn === 'w';
+  const choices = ['q', 'r', 'b', 'n'];
+  promoPickerEl.innerHTML = '';
+  for (const pr of choices) {
+    const btn = document.createElement('button');
+    btn.className = 'promo-btn';
+    btn.title = 'Promote to ' + pr.toUpperCase();
+    btn.innerHTML = buildPieceSvg(isWhite ? pr.toUpperCase() : pr);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const pending = pendingPromotion;
+      pendingPromotion = null;
+      promoPickerEl.classList.add('hidden');
+      if (pending) executeMove(pending.fromSq, pending.toSq, pr);
+    });
+    promoPickerEl.appendChild(btn);
+  }
+  promoPickerEl.classList.remove('hidden');
+}
+
+function executeMove(fromSq, toSq, promotion) {
+  const result = game.move(fromSq, toSq, promotion);
+  if (!result) return false;
+
+  if (plyIndex < moveHistory.length) {
+    moveHistory = moveHistory.slice(0, plyIndex);
+  }
+  moveHistory.push({
+    from: result.from,
+    to: result.to,
+    uci: result.uci,
+    san: result.san,
+    fen: result.fen,
+  });
+  plyIndex = moveHistory.length;
+  selectedSquare = null;
+  dragFrom = null;
+  renderBoard();
+  startAnalysis();
+  return true;
+}
+
+function tryUserMove(fromSq, toSq) {
+  const legal = game.legalMoves(fromSq).filter((m) => m.to === toSq);
+  if (legal.length === 0) return false;
+  if (legal.some((m) => m.promotion)) {
+    showPromotionPicker(fromSq, toSq);
+    return true;
+  }
+  return executeMove(fromSq, toSq);
+}
+
+function handleSquareClick(sq) {
+  if (editMode) {
+    const r = RANKS.indexOf(sq[1]);
+    const c = FILES.indexOf(sq[0]);
+    if (r < 0 || c < 0) return;
+    game.grid[r][c] = palettePiece ? (game.grid[r][c] === palettePiece ? null : palettePiece) : null;
+    rootFen = game.fen();
+    moveHistory = [];
+    plyIndex = 0;
+    pvMap.clear();
+    renderBoard();
+    return;
+  }
+
+  const pieceInfo = game.get(sq);
+  if (selectedSquare && game.legalMoves(selectedSquare).some((m) => m.to === sq)) {
+    tryUserMove(selectedSquare, sq);
+    return;
+  }
+  if (selectedSquare === sq) {
+    selectedSquare = null;
+    renderBoard();
+    return;
+  }
+  if (pieceInfo && pieceInfo.color === game.turn) {
+    selectedSquare = sq;
+  } else {
+    selectedSquare = null;
+  }
+  renderBoard();
+}
+
+function renderBoard() {
   const rows = orientation === 'w' ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
   const cols = orientation === 'w' ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
+
+  const lastMove = plyIndex > 0 ? moveHistory[plyIndex - 1] : null;
+  const activeOrigin = !editMode ? (dragFrom || selectedSquare) : null;
+  const legalTargets = new Set(
+    activeOrigin ? game.legalMoves(activeOrigin).map((m) => m.to) : []
+  );
+  const checkedSq = !editMode ? game.checkedKingSquare() : null;
 
   boardGridEl.innerHTML = '';
   rows.forEach((r, visualRow) => {
     cols.forEach((c, visualCol) => {
+      const sqName = FILES[c] + RANKS[r];
       const sq = document.createElement('div');
-      sq.className = 'sq ' + ((r + c) % 2 === 0 ? 'light' : 'dark');
+      const isLast = lastMove && (lastMove.from === sqName || lastMove.to === sqName);
+      const isSelected = !editMode && selectedSquare === sqName;
+
+      sq.className =
+        'sq ' +
+        ((r + c) % 2 === 0 ? 'light' : 'dark') +
+        (isLast ? ' last-move' : '') +
+        (isSelected ? ' selected' : '');
+
+      sq.addEventListener('click', () => handleSquareClick(sqName));
+      sq.addEventListener('dragover', (e) => {
+        if (!editMode) e.preventDefault();
+      });
+      sq.addEventListener('drop', (e) => {
+        e.preventDefault();
+        if (editMode) return;
+        const src = e.dataTransfer.getData('text/plain') || dragFrom;
+        dragFrom = null;
+        if (src && src !== sqName) {
+          tryUserMove(src, sqName);
+        }
+      });
+
+      if (checkedSq === sqName) {
+        const chk = document.createElement('div');
+        chk.className = 'sq-check';
+        sq.appendChild(chk);
+      }
 
       if (visualCol === 0) {
         const rankLabel = document.createElement('span');
@@ -195,22 +400,94 @@ function renderBoard(fen) {
         sq.appendChild(fileLabel);
       }
 
-      const piece = grid[r][c];
+      const piece = game.grid[r][c];
       if (piece && /^[KQRBNPkqrbnp]$/.test(piece)) {
         const wrap = document.createElement('div');
-        wrap.className = 'piece-wrap';
+        const pieceColor = piece === piece.toUpperCase() ? 'w' : 'b';
+        const canDrag = !editMode && pieceColor === game.turn;
+        wrap.className = 'piece-wrap' + (canDrag ? ' draggable' : '');
         wrap.innerHTML = buildPieceSvg(piece);
+        if (canDrag) {
+          wrap.draggable = true;
+          wrap.addEventListener('dragstart', (e) => {
+            dragFrom = sqName;
+            selectedSquare = sqName;
+            e.dataTransfer.setData('text/plain', sqName);
+          });
+          wrap.addEventListener('dragend', () => {
+            dragFrom = null;
+          });
+        }
         sq.appendChild(wrap);
       }
+
+      if (legalTargets.has(sqName)) {
+        const hint = document.createElement('span');
+        hint.className = piece ? 'legal-capture' : 'legal-dot';
+        sq.appendChild(hint);
+      }
+
       boardGridEl.appendChild(sq);
     });
   });
-  fenOut.value = fen;
-  pgnOut.value = currentPgn;
+
+  fenOut.value = currentFen();
+  pgnOut.value = rebuildPgn();
+  updateTurnAndNav();
   renderBoardArrows();
 }
 
+function jumpToPly(targetPly) {
+  const clamped = Math.max(0, Math.min(moveHistory.length, targetPly));
+  plyIndex = clamped;
+  selectedSquare = null;
+  const targetFen = clamped === 0 ? rootFen : moveHistory[clamped - 1].fen;
+  game.load(targetFen);
+  renderBoard();
+  if (analyzing) startAnalysis();
+}
+
+function buildEditorPalette() {
+  const items = [
+    'K', 'Q', 'R', 'B', 'N', 'P', null,
+    'k', 'q', 'r', 'b', 'n', 'p',
+  ];
+  piecePaletteEl.innerHTML = '';
+  for (const code of items) {
+    const btn = document.createElement('button');
+    btn.className = 'pal-btn' + (palettePiece === code ? ' selected' : '');
+    btn.title = code ? code : 'Erase square';
+    if (code) {
+      btn.innerHTML = buildPieceSvg(code);
+    } else {
+      btn.textContent = '✕';
+    }
+    btn.addEventListener('click', () => {
+      palettePiece = code;
+      buildEditorPalette();
+    });
+    piecePaletteEl.appendChild(btn);
+  }
+}
+
+function setEditMode(active) {
+  editMode = active;
+  selectedSquare = null;
+  btnEdit.classList.toggle('active', active);
+  editorPanelEl.classList.toggle('hidden', !active);
+  if (active) {
+    buildEditorPalette();
+    stopAnalysis();
+    statusSubtitle.textContent = 'Board Editor · Tap squares to place or remove pieces';
+  }
+  renderBoard();
+}
+
 function startAnalysis() {
+  if (!game.findKing('w') || !game.findKing('b')) {
+    statusSubtitle.textContent = 'Need both White and Black kings to analyze';
+    return;
+  }
   analyzing = true;
   pvMap.clear();
   renderBoardArrows();
@@ -220,7 +497,7 @@ function startAnalysis() {
       type: 'ANALYZE_POSITION',
       hostName: HOST_NAME,
       stockfishPath: activeStockfishPath,
-      fen: currentFen,
+      fen: currentFen(),
       depth: activeDepth,
       multiPv: DEFAULT_MULTIPV,
       threads: DEFAULT_THREADS,
@@ -256,6 +533,7 @@ function renderPvLines() {
   for (const line of sorted) {
     const row = document.createElement('div');
     row.className = 'pv-row';
+    row.title = 'Click to play best move on board';
     const score = document.createElement('span');
     score.className = 'pv-score' + (line.isNegative ? ' neg' : '');
     score.textContent = line.scoreText;
@@ -263,6 +541,12 @@ function renderPvLines() {
     moves.textContent = 'd' + line.depth + ' · ' + line.pv;
     row.appendChild(score);
     row.appendChild(moves);
+    row.addEventListener('click', () => {
+      const firstUci = (line.pv || '').split(' ')[0];
+      if (firstUci && firstUci.length >= 4 && !editMode) {
+        executeMove(firstUci.slice(0, 2), firstUci.slice(2, 4), firstUci[4]);
+      }
+    });
     pvList.appendChild(row);
   }
   const top = sorted[0];
@@ -272,38 +556,151 @@ function renderPvLines() {
   renderBoardArrows();
 }
 
-function buildPgnFromScan(data) {
-  const today = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
-  const headers = [
-    '[Event "' + (data.title || 'Webpage Scan').replace(/"/g, "'") + '"]',
-    '[Site "' + (data.site || 'Web') + '"]',
-    '[Date "' + today + '"]',
-    '[White "White"]',
-    '[Black "Black"]',
-    '[Result "*"]',
-  ];
-
-  const hasMoves = Array.isArray(data.movesSan) && data.movesSan.length > 0;
-  if (hasMoves && data.fromStartPos) {
-    const moves = data.movesSan
-      .map((m, i) => (i % 2 === 0 ? Math.floor(i / 2) + 1 + '. ' + m : m))
-      .join(' ');
-    return headers.join('\n') + '\n\n' + moves + ' *';
-  }
-
-  headers.push('[SetUp "1"]');
-  headers.push('[FEN "' + data.fen + '"]');
-  return headers.join('\n') + '\n\n*';
-}
-
 function applyScannedData(data) {
   if (!data || !data.fen) return;
-  currentFen = data.fen;
+
+  scanMeta = {
+    title: data.title || 'Webpage Scan',
+    site: data.site || 'Web',
+    fromStartPos: Boolean(data.fromStartPos),
+  };
+
+  let replayed = false;
+  if (Array.isArray(data.movesSan) && data.movesSan.length > 0 && data.fromStartPos) {
+    try {
+      const replayGame = new window.GambitChess(START_FEN);
+      const history = [];
+      let allOk = true;
+      for (const san of data.movesSan) {
+        const mv = replayGame.moveSan(san);
+        if (!mv) {
+          allOk = false;
+          break;
+        }
+        history.push({ from: mv.from, to: mv.to, uci: mv.uci, san: mv.san, fen: mv.fen });
+      }
+      if (allOk && history.length > 0) {
+        game = replayGame;
+        rootFen = START_FEN;
+        moveHistory = history;
+        plyIndex = history.length;
+        replayed = true;
+      }
+    } catch (_) {}
+  }
+
+  if (!replayed) {
+    try {
+      game.load(data.fen);
+    } catch (err) {
+      statusSubtitle.textContent = 'Invalid FEN scanned: ' + String(err);
+      return;
+    }
+    rootFen = game.fen();
+    moveHistory = [];
+    plyIndex = 0;
+  }
+
   orientation = data.orientation || 'w';
-  currentPgn = buildPgnFromScan(data);
+  selectedSquare = null;
   statusSubtitle.textContent = (data.site || 'Web') + ' · ' + (data.detector || 'Scanned');
-  renderBoard(currentFen);
-  startAnalysis();
+  renderBoard();
+  if (game.findKing('w') && game.findKing('b')) {
+    startAnalysis();
+  }
+}
+
+function cropImageToDataUrl(dataUrl, rect) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const scaleX = rect.vw ? img.width / rect.vw : (rect.dpr || 1);
+      const scaleY = rect.vh ? img.height / rect.vh : (rect.dpr || 1);
+      const sx = Math.max(0, Math.round(rect.x * scaleX));
+      const sy = Math.max(0, Math.round(rect.y * scaleY));
+      const sw = Math.min(img.width - sx, Math.round(rect.width * scaleX));
+      const sh = Math.min(img.height - sy, Math.round(rect.height * scaleY));
+      if (sw < 16 || sh < 16) {
+        reject(new Error('Selected region is too small.'));
+        return;
+      }
+      const maxEdge = 1024;
+      const down = Math.min(1, maxEdge / Math.max(sw, sh));
+      const outW = Math.max(16, Math.round(sw * down));
+      const outH = Math.max(16, Math.round(sh * down));
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+      resolve(canvas.toDataURL('image/png'));
+    };
+    img.onerror = () => reject(new Error('Could not decode captured screenshot.'));
+    img.src = dataUrl;
+  });
+}
+
+function scanImageWithNativeHost(dataUrl) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(
+      {
+        type: 'SCAN_IMAGE_NATIVE',
+        hostName: HOST_NAME,
+        stockfishPath: activeStockfishPath,
+        dataUrl,
+      },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(res || { ok: false, error: 'No response from native scanner.' });
+      }
+    );
+  });
+}
+
+async function processCapturedRegion(payload) {
+  if (!payload || !payload.dataUrl || !payload.rect) return;
+  statusSubtitle.textContent = activeGeminiKey
+    ? 'Reading diagram with Gemini Vision...'
+    : 'Recognizing diagram with ONNX model...';
+
+  try {
+    const cropped = await cropImageToDataUrl(payload.dataUrl, payload.rect);
+    let ocrResult = null;
+    let detectedOrientation = 'w';
+    let detectorLabel = '';
+
+    if (activeGeminiKey) {
+      ocrResult = await window.GambitBoardOCR.recognizeDataUrlWithGemini(cropped, activeGeminiKey);
+      detectorLabel = ocrResult.mode;
+    } else {
+      const nativeRes = await scanImageWithNativeHost(cropped);
+      if (nativeRes && nativeRes.ok && nativeRes.result && nativeRes.result.fen) {
+        ocrResult = { fen: nativeRes.result.fen };
+        detectedOrientation = nativeRes.result.orientation || 'w';
+        const pct = Math.round((nativeRes.result.confidence || 0) * 100);
+        detectorLabel = nativeRes.result.detector + (pct > 0 ? ' · ' + pct + '% conf' : '');
+      } else {
+        ocrResult = await window.GambitBoardOCR.recognizeDataUrlLocal(cropped);
+        detectorLabel = ocrResult.mode + ' (verify with Edit)';
+      }
+    }
+
+    chrome.storage.local.remove(['gambitlens_last_crop']);
+    applyScannedData({
+      fen: ocrResult.fen,
+      movesSan: [],
+      fromStartPos: false,
+      orientation: detectedOrientation,
+      site: payload.site || 'Book / PDF',
+      title: payload.title || 'Diagram Scan',
+      detector: detectorLabel,
+    });
+  } catch (err) {
+    statusSubtitle.textContent = 'Book scan error: ' + String(err.message || err);
+  }
 }
 
 function loadSavedPositions() {
@@ -331,10 +728,12 @@ function loadSavedPositions() {
       loadBtn.className = 'link-btn';
       loadBtn.textContent = 'Load';
       loadBtn.addEventListener('click', () => {
-        currentFen = item.fen;
-        currentPgn = item.pgn;
-        renderBoard(currentFen);
-        startAnalysis();
+        applyScannedData({
+          fen: item.fen,
+          title: item.title,
+          site: 'Saved Library',
+          detector: 'Loaded',
+        });
       });
 
       const delBtn = document.createElement('button');
@@ -355,13 +754,23 @@ function loadSavedPositions() {
 }
 
 function loadConfigAndLastScan() {
-  chrome.storage.local.get(['gambitlens_cfg', 'gambitlens_last_scan'], (res) => {
+  chrome.storage.local.get(['gambitlens_cfg', 'gambitlens_last_scan', 'gambitlens_last_crop'], (res) => {
     if (res.gambitlens_cfg) {
       if (res.gambitlens_cfg.stockfishPath) activeStockfishPath = res.gambitlens_cfg.stockfishPath;
       if (res.gambitlens_cfg.depth) activeDepth = Number(res.gambitlens_cfg.depth) || activeDepth;
+      if (typeof res.gambitlens_cfg.geminiKey === 'string') activeGeminiKey = res.gambitlens_cfg.geminiKey;
     }
     cfgPathInput.value = activeStockfishPath;
     cfgDepthInput.value = String(activeDepth);
+    cfgGeminiInput.value = activeGeminiKey;
+
+    if (res.gambitlens_last_crop && res.gambitlens_last_crop.dataUrl) {
+      const cropAge = Date.now() - (res.gambitlens_last_crop.capturedAt || 0);
+      if (cropAge < 60000) {
+        processCapturedRegion(res.gambitlens_last_crop);
+        return;
+      }
+    }
 
     if (res.gambitlens_last_scan && res.gambitlens_last_scan.fen) {
       const ageMs = Date.now() - (res.gambitlens_last_scan.scannedAt || 0);
@@ -375,13 +784,19 @@ function loadConfigAndLastScan() {
 function saveConfig() {
   activeStockfishPath = cfgPathInput.value.trim() || activeStockfishPath;
   activeDepth = Math.max(8, Math.min(30, Number(cfgDepthInput.value) || 18));
+  activeGeminiKey = cfgGeminiInput.value.trim();
   chrome.storage.local.set({
-    gambitlens_cfg: { stockfishPath: activeStockfishPath, depth: activeDepth },
+    gambitlens_cfg: {
+      stockfishPath: activeStockfishPath,
+      depth: activeDepth,
+      geminiKey: activeGeminiKey,
+    },
   });
 }
 
 cfgPathInput.addEventListener('change', saveConfig);
 cfgDepthInput.addEventListener('change', saveConfig);
+cfgGeminiInput.addEventListener('change', saveConfig);
 
 document.getElementById('btn-scan').addEventListener('click', () => {
   statusSubtitle.textContent = 'Scanning active tab...';
@@ -396,6 +811,55 @@ document.getElementById('btn-scan').addEventListener('click', () => {
   });
 });
 
+document.getElementById('btn-scan-region').addEventListener('click', () => {
+  saveConfig();
+  statusSubtitle.textContent = 'Drag a box around the chessboard diagram...';
+  chrome.runtime.sendMessage({ type: 'START_REGION_SCAN' }, (res) => {
+    if (chrome.runtime.lastError) {
+      statusSubtitle.textContent = 'Region scan error: ' + chrome.runtime.lastError.message;
+      return;
+    }
+    if (!res || !res.ok) {
+      statusSubtitle.textContent = (res && res.error) || 'Could not start region scan.';
+    }
+  });
+});
+
+btnNavStart.addEventListener('click', () => jumpToPly(0));
+btnNavPrev.addEventListener('click', () => jumpToPly(plyIndex - 1));
+btnNavNext.addEventListener('click', () => jumpToPly(plyIndex + 1));
+btnNavEnd.addEventListener('click', () => jumpToPly(moveHistory.length));
+
+btnEdit.addEventListener('click', () => setEditMode(!editMode));
+document.getElementById('btn-editor-done').addEventListener('click', () => {
+  setEditMode(false);
+  if (game.findKing('w') && game.findKing('b')) {
+    startAnalysis();
+  }
+});
+document.getElementById('btn-editor-start').addEventListener('click', () => {
+  game.load(START_FEN);
+  rootFen = START_FEN;
+  moveHistory = [];
+  plyIndex = 0;
+  renderBoard();
+});
+document.getElementById('btn-editor-clear').addEventListener('click', () => {
+  game.load('8/8/8/8/8/8/8/8 w - - 0 1');
+  rootFen = game.fen();
+  moveHistory = [];
+  plyIndex = 0;
+  renderBoard();
+});
+btnTurnToggle.addEventListener('click', () => {
+  game.turn = game.turn === 'w' ? 'b' : 'w';
+  game.epSquare = null;
+  rootFen = game.fen();
+  moveHistory = [];
+  plyIndex = 0;
+  renderBoard();
+});
+
 document.getElementById('btn-test-host').addEventListener('click', () => {
   saveConfig();
   statusSubtitle.textContent = 'Testing native host ' + HOST_NAME + '...';
@@ -408,20 +872,21 @@ document.getElementById('btn-test-host').addEventListener('click', () => {
 
 document.getElementById('btn-analyze').addEventListener('click', () => {
   saveConfig();
+  if (editMode) setEditMode(false);
   startAnalysis();
 });
 document.getElementById('btn-stop').addEventListener('click', stopAnalysis);
 document.getElementById('btn-flip').addEventListener('click', () => {
   orientation = orientation === 'w' ? 'b' : 'w';
-  renderBoard(currentFen);
+  renderBoard();
 });
 document.getElementById('btn-copy-pgn').addEventListener('click', () => {
-  navigator.clipboard.writeText(currentPgn).then(() => {
+  navigator.clipboard.writeText(rebuildPgn()).then(() => {
     statusSubtitle.textContent = 'Copied PGN to clipboard';
   });
 });
 document.getElementById('btn-download-pgn').addEventListener('click', () => {
-  const blob = new Blob([currentPgn], { type: 'application/x-chess-pgn' });
+  const blob = new Blob([rebuildPgn()], { type: 'application/x-chess-pgn' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -430,19 +895,24 @@ document.getElementById('btn-download-pgn').addEventListener('click', () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 document.getElementById('btn-copy-fen').addEventListener('click', () => {
-  navigator.clipboard.writeText(currentFen).then(() => {
+  navigator.clipboard.writeText(currentFen()).then(() => {
     statusSubtitle.textContent = 'Copied FEN to clipboard';
   });
 });
 document.getElementById('btn-load-fen').addEventListener('click', () => {
   const candidate = fenOut.value.trim();
-  if (candidate.split('/').length === 8) {
-    currentFen = candidate;
-    currentPgn = buildPgnFromScan({ fen: candidate, movesSan: [], fromStartPos: false, site: 'Manual FEN', title: 'Manual Position' });
-    renderBoard(currentFen);
-    startAnalysis();
-  } else {
-    statusSubtitle.textContent = 'Enter a valid 8-rank FEN string to load.';
+  try {
+    const test = new window.GambitChess(candidate);
+    applyScannedData({
+      fen: test.fen(),
+      movesSan: [],
+      fromStartPos: false,
+      site: 'Manual FEN',
+      title: 'Manual Position',
+      detector: 'FEN Loaded',
+    });
+  } catch (err) {
+    statusSubtitle.textContent = 'Invalid FEN: ' + String(err.message || err);
   }
 });
 document.getElementById('btn-save').addEventListener('click', () => {
@@ -451,8 +921,8 @@ document.getElementById('btn-save').addEventListener('click', () => {
     items.unshift({
       id: String(Date.now()),
       title: 'Position · ' + new Date().toLocaleTimeString(),
-      fen: currentFen,
-      pgn: currentPgn,
+      fen: currentFen(),
+      pgn: rebuildPgn(),
     });
     chrome.storage.local.set({ gambitlens_saved: items.slice(0, 50) }, loadSavedPositions);
   });
@@ -462,11 +932,15 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (!msg || !msg.type) return;
   if (msg.type === 'SCANNED_POSITION' && msg.payload) {
     applyScannedData(msg.payload);
+  } else if (msg.type === 'REGION_CAPTURED' && msg.payload) {
+    processCapturedRegion(msg.payload);
+  } else if (msg.type === 'REGION_CANCELLED') {
+    statusSubtitle.textContent = 'Diagram selection cancelled';
   } else if (msg.type === 'COMMAND_TOGGLE_ENGINE') {
     if (analyzing) stopAnalysis(); else startAnalysis();
   } else if (msg.type === 'COMMAND_FLIP_BOARD') {
     orientation = orientation === 'w' ? 'b' : 'w';
-    renderBoard(currentFen);
+    renderBoard();
   } else if (msg.type === 'NATIVE_STATUS') {
     if (msg.connected) {
       statusSubtitle.textContent =
@@ -489,7 +963,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       const cp = (line.match(/\bscore\s+cp\s+(-?\d+)/) || [])[1];
       const mate = (line.match(/\bscore\s+mate\s+(-?\d+)/) || [])[1];
       const pv = (line.match(/\bpv\s+(.+)$/) || [])[1] || '';
-      const side = currentFen.split(' ')[1] === 'b' ? -1 : 1;
+      const side = currentFen().split(' ')[1] === 'b' ? -1 : 1;
       let scoreText = '0.00';
       let whitePct = 50;
       let isNegative = false;
@@ -518,6 +992,6 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
 });
 
-renderBoard(currentFen);
+renderBoard();
 loadConfigAndLastScan();
 loadSavedPositions();

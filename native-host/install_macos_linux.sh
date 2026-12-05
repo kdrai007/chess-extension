@@ -22,7 +22,7 @@ if [[ -d "$EXT_ROOT/icons" ]]; then
   chmod 755 "$EXT_ROOT/icons"
   chmod 644 "$EXT_ROOT/icons/"*.png 2>/dev/null || true
 fi
-chmod 644 "$EXT_ROOT/manifest.json" "$EXT_ROOT/sidepanel.html" "$EXT_ROOT/sidepanel.css" "$EXT_ROOT/sidepanel.js" "$EXT_ROOT/background.js" "$EXT_ROOT/content.js" 2>/dev/null || true
+chmod 644 "$EXT_ROOT/"*.json "$EXT_ROOT/"*.html "$EXT_ROOT/"*.css "$EXT_ROOT/"*.js 2>/dev/null || true
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   TARGET_DIRS=(
@@ -67,6 +67,18 @@ if [[ -z "$STOCKFISH_BIN" ]]; then
       break
     fi
   done
+fi
+
+if [[ -f "$SCRIPT_DIR/requirements.txt" ]]; then
+  if [[ ! -x "$SCRIPT_DIR/.venv/bin/python3" ]]; then
+    if command -v uv >/dev/null 2>&1; then
+      uv venv "$SCRIPT_DIR/.venv"
+      uv pip install --python "$SCRIPT_DIR/.venv/bin/python3" -r "$SCRIPT_DIR/requirements.txt"
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -m venv "$SCRIPT_DIR/.venv"
+      "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" || true
+    fi
+  fi
 fi
 
 if [[ -n "$STOCKFISH_BIN" ]]; then

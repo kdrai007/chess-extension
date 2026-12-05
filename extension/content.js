@@ -212,8 +212,50 @@
     };
   }
 
+  function parsePgnMovesFromText(rawText) {
+    if (!rawText) return null;
+    const fenTag = rawText.match(/\[FEN\s+"([^"]+)"\]/);
+    const stripped = rawText
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\{[^}]*\}/g, ' ')
+      .replace(/\([^)]*\)/g, ' ');
+    const moveStart = stripped.search(/\b1\.\s*[a-hKQRBNO]/);
+    if (moveStart === -1 && !fenTag) return null;
+    const body = moveStart !== -1 ? stripped.slice(moveStart) : stripped;
+    const tokens = body
+      .replace(/\d+\.\.\./g, ' ')
+      .replace(/\d+\./g, ' ')
+      .split(/\s+/)
+      .map((t) => t.trim().replace(/[?!]+$/g, ''))
+      .filter(
+        (t) =>
+          t &&
+          !/^(1-0|0-1|1\/2-1\/2|\*)$/.test(t) &&
+          !/^\$\d+$/.test(t) &&
+          /^(O-O(-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](=[QRBN])?[+#]?)$/.test(t)
+      );
+    if (tokens.length < 2 && !fenTag) return null;
+    return {
+      fen: fenTag ? fenTag[1].trim() : 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      movesSan: tokens,
+      fromStartPos: !fenTag,
+    };
+  }
+
   function scanTextFenOrPgn(rawText, label) {
     if (!rawText) return null;
+    const pgn = parsePgnMovesFromText(rawText);
+    if (pgn && pgn.movesSan.length >= 2) {
+      return {
+        fen: pgn.fen,
+        movesSan: pgn.movesSan,
+        fromStartPos: pgn.fromStartPos,
+        orientation: 'w',
+        detector: label + ' (PGN)',
+        site: location.hostname,
+        title: document.title,
+      };
+    }
     const fenMatch = rawText.match(
       /([rnbqkpRNBQKP1-8]+\/){7}[rnbqkpRNBQKP1-8]+\s+[wb]\s+[-KQkq]+\s+[-a-h1-8]+(?:\s+\d+\s+\d+)?/
     );

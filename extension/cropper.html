@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>GambitLens — Crop Chess Diagram</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: #0F172A;
+        color: #FFFFFF;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        overflow: auto;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+      .bar {
+        position: sticky;
+        top: 0;
+        width: 100%;
+        padding: 10px 16px;
+        background: #1E293B;
+        border-bottom: 1px solid #334155;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        z-index: 10;
+        font-size: 13px;
+      }
+      .wrap {
+        position: relative;
+        margin: 16px;
+        cursor: crosshair;
+        user-select: none;
+      }
+      img {
+        display: block;
+        max-width: 96vw;
+        height: auto;
+      }
+      .box {
+        position: absolute;
+        border: 2px solid #3B82F6;
+        background: rgba(59, 130, 246, 0.18);
+        display: none;
+        pointer-events: none;
+      }
+      button {
+        background: #334155;
+        color: #FFF;
+        border: none;
+        border-radius: 6px;
+        padding: 6px 12px;
+        cursor: pointer;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="bar">
+      <span>Drag a box around the chessboard diagram to scan into GambitLens</span>
+      <button id="btn-cancel">Cancel</button>
+    </div>
+    <div id="wrap" class="wrap">
+      <img id="shot" alt="Captured tab" />
+      <div id="box" class="box"></div>
+    </div>
+    <script src="cropper.js"></script>
+  </body>
+</html>

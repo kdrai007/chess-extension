@@ -6,6 +6,7 @@ let nativePort = null;
 let currentHostName = DEFAULT_HOST_NAME;
 let engineReady = false;
 let pendingCommands = [];
+const pendingScanResolvers = new Map();
 
 function configureSidePanel() {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -21,6 +22,11 @@ function registerContextMenus() {
     chrome.contextMenus.create({
       id: 'gambitlens-scan-page',
       title: 'Scan Chess Position to Side Panel',
+      contexts: ['page', 'image', 'frame'],
+    });
+    chrome.contextMenus.create({
+      id: 'gambitlens-scan-region',
+      title: 'Scan Chess Diagram Region (Book / PDF / Image)',
       contexts: ['page', 'image', 'frame'],
     });
     chrome.contextMenus.create({
@@ -83,6 +89,22 @@ function connectNativeStockfish(hostName, stockfishPath) {
 
     nativePort.onMessage.addListener((msg) => {
       if (!msg) return;
+      if (msg.scanResult && msg.scanResult.requestId) {
+        const resolver = pendingScanResolvers.get(msg.scanResult.requestId);
+        if (resolver) {
+          pendingScanResolvers.delete(msg.scanResult.requestId);
+          resolver({ ok: true, result: msg.scanResult });
+        }
+        return;
+      }
+      if (msg.scanError && msg.scanError.requestId) {
+        const resolver = pendingScanResolvers.get(msg.scanError.requestId);
+        if (resolver) {
+          pendingScanResolvers.delete(msg.scanError.requestId);
+          resolver({ ok: false, error: msg.scanError.error || 'Native image scan failed.' });
+        }
+        return;
+      }
       if (msg.pong) {
         broadcast({
           type: 'NATIVE_STATUS',
@@ -119,6 +141,10 @@ function connectNativeStockfish(hostName, stockfishPath) {
       nativePort = null;
       engineReady = false;
       pendingCommands = [];
+      for (const [id, resolver] of pendingScanResolvers.entries()) {
+        pendingScanResolvers.delete(id);
+        resolver({ ok: false, error: err });
+      }
       broadcast({
         type: 'NATIVE_STATUS',
         connected: false,
@@ -209,11 +235,71 @@ async function scanActiveTab(tabId, selectionText) {
   }
 }
 
+let pendingCrop = null;
+
+async function startRegionScan(tabId) {
+  let targetTab = null;
+  if (tabId) {
+    try {
+      targetTab = await chrome.tabs.get(tabId);
+    } catch (_) {}
+  }
+  if (!targetTab) {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    targetTab = tabs[0] || null;
+  }
+  if (!targetTab || !targetTab.id) {
+    return { ok: false, error: 'No active browser tab found.' };
+  }
+
+  let dataUrl = null;
+  try {
+    dataUrl = await chrome.tabs.captureVisibleTab(targetTab.windowId, { format: 'png' });
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        'Could not capture tab screenshot (' +
+        String(err) +
+        '). For local file:// PDFs, enable "Allow access to file URLs" in chrome://extensions.',
+    };
+  }
+
+  let site = 'PDF / Book';
+  try {
+    site = new URL(targetTab.url || '').hostname || 'Local PDF / Image';
+  } catch (_) {}
+
+  pendingCrop = {
+    dataUrl,
+    site,
+    title: targetTab.title || 'Book Diagram Scan',
+  };
+  await chrome.storage.local.set({ gambitlens_pending_crop: pendingCrop });
+
+  if (!isRestrictedUrl(targetTab.url || '')) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        files: ['crop-overlay.js'],
+      });
+      return { ok: true, mode: 'overlay' };
+    } catch (_) {
+      // Fall through to extension cropper tab (e.g. built-in PDF viewer)
+    }
+  }
+
+  await chrome.tabs.create({ url: chrome.runtime.getURL('cropper.html') });
+  return { ok: true, mode: 'cropper-tab' };
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (tab && tab.windowId && chrome.sidePanel && chrome.sidePanel.open) {
     chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
   }
-  if (info.menuItemId === 'gambitlens-analyze-selection') {
+  if (info.menuItemId === 'gambitlens-scan-region') {
+    await startRegionScan(tab && tab.id);
+  } else if (info.menuItemId === 'gambitlens-analyze-selection') {
     await scanActiveTab(tab && tab.id, info.selectionText || '');
   } else {
     await scanActiveTab(tab && tab.id, '');
@@ -304,6 +390,90 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 
   if (request.type === 'TRIGGER_SCAN') {
     scanActiveTab(null, '').then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (request.type === 'START_REGION_SCAN') {
+    startRegionScan(null).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (request.type === 'SCAN_IMAGE_NATIVE' && request.dataUrl) {
+    const port = connectNativeStockfish(request.hostName || currentHostName, request.stockfishPath);
+    if (!port) {
+      sendResponse({ ok: false, error: 'Native host is not connected.' });
+      return true;
+    }
+    const requestId = 'scan_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+    const timer = setTimeout(() => {
+      const resolver = pendingScanResolvers.get(requestId);
+      if (resolver) {
+        pendingScanResolvers.delete(requestId);
+        resolver({ ok: false, error: 'Native image scan timed out.' });
+      }
+    }, 15000);
+    pendingScanResolvers.set(requestId, (payload) => {
+      clearTimeout(timer);
+      sendResponse(payload);
+    });
+    try {
+      port.postMessage({ scanImage: request.dataUrl, requestId });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingScanResolvers.delete(requestId);
+      sendResponse({ ok: false, error: String(err) });
+    }
+    return true;
+  }
+
+  if (request.type === 'CROPPER_GET_IMAGE') {
+    if (pendingCrop && pendingCrop.dataUrl) {
+      sendResponse({ dataUrl: pendingCrop.dataUrl });
+    } else {
+      chrome.storage.local.get(['gambitlens_pending_crop'], (res) => {
+        sendResponse({
+          dataUrl: res.gambitlens_pending_crop ? res.gambitlens_pending_crop.dataUrl : null,
+        });
+      });
+    }
+    return true;
+  }
+
+  if (request.type === 'REGION_SELECTED' && request.rect) {
+    const finish = (cropInfo) => {
+      if (!cropInfo || !cropInfo.dataUrl) {
+        sendResponse({ ok: false });
+        return;
+      }
+      const payload = {
+        dataUrl: cropInfo.dataUrl,
+        rect: request.rect,
+        site: cropInfo.site || 'Book / PDF',
+        title: cropInfo.title || 'Diagram Scan',
+        capturedAt: Date.now(),
+      };
+      pendingCrop = null;
+      chrome.storage.local.remove(['gambitlens_pending_crop']);
+      chrome.storage.local.set({ gambitlens_last_crop: payload });
+      broadcast({ type: 'REGION_CAPTURED', payload });
+      sendResponse({ ok: true });
+    };
+
+    if (pendingCrop && pendingCrop.dataUrl) {
+      finish(pendingCrop);
+    } else {
+      chrome.storage.local.get(['gambitlens_pending_crop'], (res) => {
+        finish(res.gambitlens_pending_crop || null);
+      });
+    }
+    return true;
+  }
+
+  if (request.type === 'REGION_CANCELLED') {
+    pendingCrop = null;
+    chrome.storage.local.remove(['gambitlens_pending_crop']);
+    broadcast({ type: 'REGION_CANCELLED' });
+    sendResponse({ ok: true });
     return true;
   }
 

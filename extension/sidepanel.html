@@ -12,7 +12,10 @@
         <h1>GambitLens</h1>
         <p id="status-subtitle">Native Stockfish · Ready</p>
       </div>
-      <button id="btn-scan" class="btn-primary" title="Scan active tab (Alt+Shift+S)">Scan Page</button>
+      <div class="header-actions">
+        <button id="btn-scan-region" class="btn-outline" title="Crop chess diagram from a PDF, book, or image">Scan Book</button>
+        <button id="btn-scan" class="btn-primary" title="Scan active tab DOM (Alt+Shift+S)">Scan Page</button>
+      </div>
     </header>
 
     <main class="sp-main">
@@ -21,9 +24,20 @@
           <div id="eval-white" class="eval-white" style="height: 50%"></div>
           <span id="eval-label" class="eval-label dark-text">0.00</span>
         </div>
-        <div id="board" class="chess-board" aria-label="Scanned chessboard">
+        <div id="board" class="chess-board" aria-label="Interactive chessboard">
           <div id="board-grid" class="board-grid"></div>
           <svg id="board-arrows" class="board-arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+          <div id="promo-picker" class="promo-picker hidden" role="dialog" aria-label="Choose promotion piece"></div>
+        </div>
+      </section>
+
+      <section class="nav-row">
+        <span id="turn-badge" class="turn-badge">White to move</span>
+        <div class="nav-btns">
+          <button id="btn-nav-start" class="btn-nav" title="First position">|&lt;</button>
+          <button id="btn-nav-prev" class="btn-nav" title="Previous move">&lt;</button>
+          <button id="btn-nav-next" class="btn-nav" title="Next move">&gt;</button>
+          <button id="btn-nav-end" class="btn-nav" title="Latest move">&gt;|</button>
         </div>
       </section>
 
@@ -31,7 +45,21 @@
         <button id="btn-analyze" class="btn-secondary">Analyze</button>
         <button id="btn-stop" class="btn-secondary">Stop</button>
         <button id="btn-flip" class="btn-secondary">Flip</button>
+        <button id="btn-edit" class="btn-secondary">Edit</button>
         <button id="btn-save" class="btn-secondary">Save</button>
+      </section>
+
+      <section id="editor-panel" class="editor-panel hidden">
+        <div class="section-head">
+          <h2>Board Editor</h2>
+          <div class="btn-group">
+            <button id="btn-turn-toggle" class="link-btn">Turn: White</button>
+            <button id="btn-editor-start" class="link-btn">Start</button>
+            <button id="btn-editor-clear" class="link-btn danger">Clear</button>
+            <button id="btn-editor-done" class="link-btn">Done</button>
+          </div>
+        </div>
+        <div id="piece-palette" class="piece-palette"></div>
       </section>
 
       <section class="panel-section">
@@ -40,7 +68,7 @@
           <button id="btn-test-host" class="link-btn">Test Native Host</button>
         </div>
         <div id="pv-list" class="pv-list">
-          <div class="empty-row">Click Scan Page or Analyze to query native Stockfish.</div>
+          <div class="empty-row">Click Scan Page, Scan Book, or move pieces on the board.</div>
         </div>
       </section>
 
@@ -53,7 +81,7 @@
             <button id="btn-copy-fen" class="link-btn">Copy FEN</button>
           </div>
         </div>
-        <textarea id="pgn-output" rows="5" readonly></textarea>
+        <textarea id="pgn-output" rows="4" readonly></textarea>
         <div class="fen-row">
           <input id="fen-output" type="text" placeholder="Paste FEN and click Load" />
           <button id="btn-load-fen" class="btn-inline">Load</button>
@@ -62,7 +90,7 @@
 
       <section class="panel-section">
         <div class="section-head">
-          <h2>Native Stockfish Config</h2>
+          <h2>Engine &amp; Vision Config</h2>
           <span id="engine-meta" class="mono-muted">com.gambitlens.stockfish</span>
         </div>
         <div class="config-grid">
@@ -75,6 +103,10 @@
             <input id="cfg-depth" type="number" min="8" max="30" />
           </label>
         </div>
+        <label class="config-full">
+          <span>Gemini Vision API Key (optional, for accurate Book/PDF OCR)</span>
+          <input id="cfg-gemini-key" type="password" placeholder="Leave blank for offline local OCR" />
+        </label>
       </section>
 
       <section class="panel-section">
@@ -85,6 +117,9 @@
         <div id="saved-list" class="saved-list"></div>
       </section>
     </main>
+
+    <script src="chess-engine.js"></script>
+    <script src="board-ocr.js"></script>
     <script src="sidepanel.js"></script>
   </body>
 </html>

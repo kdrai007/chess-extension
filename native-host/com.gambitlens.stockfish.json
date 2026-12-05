@@ -1,0 +1,9 @@
+{
+  "name": "com.gambitlens.stockfish",
+  "description": "GambitLens Native Stockfish UCI Bridge",
+  "path": "/ABSOLUTE/PATH/TO/gambitlens/native-host/stockfish_host.py",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://nidhipagdiggibmkhcadgfhjgmccklci/"
+  ]
+}

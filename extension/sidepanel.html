@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GambitLens</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="sp-header">
+      <div class="header-meta">
+        <h1>GambitLens</h1>
+        <p id="status-subtitle">Native Stockfish · Ready</p>
+      </div>
+      <button id="btn-scan" class="btn-primary" title="Scan active tab (Alt+Shift+S)">Scan Page</button>
+    </header>
+
+    <main class="sp-main">
+      <section class="board-row">
+        <div class="eval-bar" aria-label="Evaluation bar">
+          <div id="eval-white" class="eval-white" style="height: 50%"></div>
+          <span id="eval-label" class="eval-label dark-text">0.00</span>
+        </div>
+        <div id="board" class="chess-board" aria-label="Scanned chessboard">
+          <div id="board-grid" class="board-grid"></div>
+          <svg id="board-arrows" class="board-arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+        </div>
+      </section>
+
+      <section class="toolbar">
+        <button id="btn-analyze" class="btn-secondary">Analyze</button>
+        <button id="btn-stop" class="btn-secondary">Stop</button>
+        <button id="btn-flip" class="btn-secondary">Flip</button>
+        <button id="btn-save" class="btn-secondary">Save</button>
+      </section>
+
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>Stockfish Lines</h2>
+          <button id="btn-test-host" class="link-btn">Test Native Host</button>
+        </div>
+        <div id="pv-list" class="pv-list">
+          <div class="empty-row">Click Scan Page or Analyze to query native Stockfish.</div>
+        </div>
+      </section>
+
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>Extracted PGN &amp; FEN</h2>
+          <div class="btn-group">
+            <button id="btn-copy-pgn" class="link-btn">Copy PGN</button>
+            <button id="btn-download-pgn" class="link-btn">.pgn</button>
+            <button id="btn-copy-fen" class="link-btn">Copy FEN</button>
+          </div>
+        </div>
+        <textarea id="pgn-output" rows="5" readonly></textarea>
+        <div class="fen-row">
+          <input id="fen-output" type="text" placeholder="Paste FEN and click Load" />
+          <button id="btn-load-fen" class="btn-inline">Load</button>
+        </div>
+      </section>
+
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>Native Stockfish Config</h2>
+          <span id="engine-meta" class="mono-muted">com.gambitlens.stockfish</span>
+        </div>
+        <div class="config-grid">
+          <label>
+            <span>Stockfish Binary Path</span>
+            <input id="cfg-stockfish-path" type="text" />
+          </label>
+          <label>
+            <span>Depth</span>
+            <input id="cfg-depth" type="number" min="8" max="30" />
+          </label>
+        </div>
+      </section>
+
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>Local Saved Positions</h2>
+          <span id="saved-count" class="mono-muted">0 saved</span>
+        </div>
+        <div id="saved-list" class="saved-list"></div>
+      </section>
+    </main>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

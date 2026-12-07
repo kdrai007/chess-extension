@@ -54,9 +54,10 @@
     }
     const minSq = Math.max(8, Math.floor(len * 0.055));
     const maxSq = Math.floor(len / 8);
+    const sqStep = maxSq - minSq > 48 ? 1 : 0.5;
     const bestBySq = [];
 
-    for (let sq = minSq; sq <= maxSq; sq += 0.5) {
+    for (let sq = minSq; sq <= maxSq; sq += sqStep) {
       const bw = sq * 8;
       const rowScores = [];
       for (let x0 = 0; x0 <= len - bw; x0 += 1) {
@@ -72,16 +73,17 @@
       for (const item of rowScores) {
         if (picked.every((p) => Math.abs(p.start - item.start) >= Math.max(4, sq * 0.25))) {
           picked.push(item);
-          if (picked.length >= 5) break;
+          if (picked.length >= 3) break;
         }
       }
       for (const item of picked) bestBySq.push(item);
     }
-    return bestBySq;
+    bestBySq.sort((a, b) => b.score - a.score);
+    return bestBySq.slice(0, 40);
   }
 
   function findBoardBounds(rgba, gray, w, h) {
-    // 1) Check for framed printed book borders first
+    // 1) Check for framed printed book borders first (thin dark frame on light page)
     const rowDark = new Float32Array(h);
     const colDark = new Float32Array(w);
     for (let y = 0; y < h; y++) {
@@ -109,7 +111,25 @@
       const bw = x1 - x0;
       const bh = y1 - y0;
       const minDim = Math.min(w, h);
-      if (bw > minDim * 0.42 && bh > minDim * 0.42 && bw / bh >= 0.88 && bw / bh <= 1.14) {
+      // Verify outer margin is light (printed page) rather than dark-mode UI background
+      let outerSum = 0;
+      let outerCnt = 0;
+      for (let y = 0; y < h; y += 4) {
+        for (let x = 0; x < w; x += 4) {
+          if (x < x0 - 2 || x > x1 + 2 || y < y0 - 2 || y > y1 + 2) {
+            outerSum += gray[y * w + x];
+            outerCnt++;
+          }
+        }
+      }
+      const outerMean = outerCnt > 0 ? outerSum / outerCnt : 200;
+      if (
+        outerMean > 155 &&
+        bw > minDim * 0.42 &&
+        bh > minDim * 0.42 &&
+        bw / bh >= 0.88 &&
+        bw / bh <= 1.14
+      ) {
         return { x0: x0 + 1, y0: y0 + 1, x1: x1 - 1, y1: y1 - 1, hasBorder: true };
       }
     }
@@ -215,12 +235,34 @@
     const ph = Math.max(4, sy1 - sy0);
     const n = pw * ph;
 
+    // Sample corner background color using median across all 4 corners (robust against coord labels/highlights)
+    const corners = [
+      [sx0, sy0],
+      [sx1 - 1, sy0],
+      [sx0, sy1 - 1],
+      [sx1 - 1, sy1 - 1],
+    ];
+    const cR = [], cG = [], cB = [];
+    for (const [cx, cy] of corners) {
+      const o = (cy * imgW + cx) * 4;
+      cR.push(rgba[o]);
+      cG.push(rgba[o + 1]);
+      cB.push(rgba[o + 2]);
+    }
+    const bgR = median(cR);
+    const bgG = median(cG);
+    const bgB = median(cB);
+    const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+
     let sum = 0;
     let sumSq = 0;
     let darkPx = 0;
-    let digitalDark = 0;
-    let digitalOutline = 0;
-    let digitalWhite = 0;
+    let hatchEdges = 0;
+    let fgCount = 0;
+    let fgBright = 0;
+    let fgDark = 0;
+    let fgLumSum = 0;
+    const fgLums = [];
 
     for (let y = sy0; y < sy1; y++) {
       const off = y * imgW;
@@ -233,9 +275,18 @@
         sum += g;
         sumSq += g * g;
         if (g < 115) darkPx++;
-        if (g < 95) digitalDark++;
-        if (g < 118) digitalOutline++;
-        if (r > 212 && gr > 212 && b > 212) digitalWhite++;
+        if (x + 1 < sx1 && Math.abs(g - gray[off + x + 1]) > 40) {
+          hatchEdges++;
+        }
+
+        const colorDist = Math.abs(r - bgR) + Math.abs(gr - bgG) + Math.abs(b - bgB);
+        if (colorDist > 42) {
+          fgCount++;
+          fgLumSum += g;
+          fgLums.push(g);
+          if (g > 152 || (g > bgLum + 22 && g > 125)) fgBright++;
+          if (g < 110 && (g < bgLum - 12 || g < 92)) fgDark++;
+        }
       }
     }
     const mean = sum / n;
@@ -259,36 +310,26 @@
       }
     }
 
-    // Sample corner background color (robust against highlights on that square)
-    const corners = [
-      [sx0, sy0],
-      [sx1 - 1, sy0],
-      [sx0, sy1 - 1],
-      [sx1 - 1, sy1 - 1],
-    ];
-    let bgR = 0, bgG = 0, bgB = 0;
-    for (const [cx, cy] of corners) {
-      const o = (cy * imgW + cx) * 4;
-      bgR += rgba[o];
-      bgG += rgba[o + 1];
-      bgB += rgba[o + 2];
-    }
-    bgR /= 4;
-    bgG /= 4;
-    bgB /= 4;
+    fgLums.sort((a, b) => a - b);
+    const fgP75Lum = fgLums.length > 0 ? fgLums[Math.floor(fgLums.length * 0.75)] : bgLum;
+    const fgMedianLum = fgLums.length > 0 ? fgLums[Math.floor(fgLums.length * 0.5)] : bgLum;
 
     return {
       mean,
       std,
       darkPx: darkPx / n,
-      digitalDark: digitalDark / n,
-      digitalOutline: digitalOutline / n,
-      digitalWhite: digitalWhite / n,
+      hatchRate: hatchEdges / n,
+      fgFrac: fgCount / n,
+      fgBrightFrac: fgBright / n,
+      fgDarkFrac: fgDark / n,
+      fgMeanLum: fgCount > 0 ? fgLumSum / fgCount : bgLum,
+      fgMedianLum,
+      fgP75Lum,
       d2: d2Total > 0 ? d2Count / d2Total : 0,
       bgR,
       bgG,
       bgB,
-      bgLum: 0.299 * bgR + 0.587 * bgG + 0.114 * bgB,
+      bgLum,
     };
   }
 
@@ -430,7 +471,8 @@
         }
       }
     } else {
-      // Digital board (Lichess, Chess.com, etc.): separate piece from local corner background & ignore translucent arrows
+      // Digital board (Lichess, Chess.com, etc.): background-relative distance + luminance
+      const thresh = isWhitePiece ? 34 : 38;
       for (let py = 0; py < ph; py++) {
         const y = sy0 + py;
         for (let px = 0; px < pw; px++) {
@@ -438,12 +480,15 @@
           const o = (y * imgW + x) * 4;
           const r = rgba[o], gr = rgba[o + 1], b = rgba[o + 2];
           const lum = gray[y * imgW + x];
+          const colorDist = Math.abs(r - bgR) + Math.abs(gr - bgG) + Math.abs(b - bgB);
           if (!isWhitePiece) {
-            if (lum < 115 && lum < bgLum - 20) fg[py * pw + px] = 1;
+            if (colorDist > thresh && (lum < 125 || lum < bgLum - 15)) {
+              fg[py * pw + px] = 1;
+            }
           } else {
-            const isBrightPiece = r > 212 && gr > 212 && b > 212;
-            const isOutline = lum < 125 && Math.abs(r - bgR) + Math.abs(gr - bgG) + Math.abs(b - bgB) > 75;
-            if (isBrightPiece || isOutline) fg[py * pw + px] = 1;
+            const isBrightInterior = colorDist > thresh && (lum > 145 || lum > bgLum + 18);
+            const isOutline = colorDist > 52 && lum < 130 && lum < bgLum - 18;
+            if (isBrightInterior || isOutline) fg[py * pw + px] = 1;
           }
         }
       }
@@ -618,6 +663,48 @@
     return c || '-';
   }
 
+  function detectFlippedOrientation(grid) {
+    let wKingRow = -1;
+    let bKingRow = -1;
+    let wPawnSum = 0;
+    let wPawnCnt = 0;
+    let bPawnSum = 0;
+    let bPawnCnt = 0;
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const p = grid[r][c];
+        if (!p) continue;
+        if (p === 'K') wKingRow = r;
+        else if (p === 'k') bKingRow = r;
+        else if (p === 'P') {
+          wPawnSum += r;
+          wPawnCnt++;
+        } else if (p === 'p') {
+          bPawnSum += r;
+          bPawnCnt++;
+        }
+      }
+    }
+    if (wKingRow >= 0 && wKingRow <= 1 && bKingRow >= 6) {
+      const wAvg = wPawnCnt > 0 ? wPawnSum / wPawnCnt : wKingRow;
+      const bAvg = bPawnCnt > 0 ? bPawnSum / bPawnCnt : bKingRow;
+      if (wAvg < 3.5 && bAvg > 3.5) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function flipGrid180(grid) {
+    const out = Array.from({ length: 8 }, () => Array(8).fill(null));
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        out[7 - r][7 - c] = grid[r][c];
+      }
+    }
+    return out;
+  }
+
   function recognizeFromImageData(imageData) {
     const { width: w, height: h, data: rgba } = imageData;
     const gray = new Uint8Array(w * h);
@@ -632,6 +719,7 @@
 
     const stats = Array.from({ length: 8 }, () => Array(8).fill(null));
     const darkStds = [];
+    const darkHatchRates = [];
 
     for (let r = 0; r < 8; r++) {
       for (let c = 0; c < 8; c++) {
@@ -649,14 +737,18 @@
         st.sx1 = sx1;
         st.sy1 = sy1;
         stats[r][c] = st;
-        if ((r + c) % 2 === 1) darkStds.push(st.std);
+        if ((r + c) % 2 === 1) {
+          darkStds.push(st.std);
+          darkHatchRates.push(st.hatchRate);
+        }
       }
     }
 
     const darkStdBase = median(darkStds);
-    const isHatched = bounds.hasBorder && darkStdBase > 32;
+    const darkHatchBase = median(darkHatchRates);
+    const isHatched = bounds.hasBorder && darkStdBase > 32 && darkHatchBase > 0.1;
 
-    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    let grid = Array.from({ length: 8 }, () => Array(8).fill(null));
     const candidates = Array.from({ length: 8 }, () => Array(8).fill(null));
 
     for (let r = 0; r < 8; r++) {
@@ -674,11 +766,13 @@
             else if (st.darkPx > 0.06) color = 'w';
           }
         } else {
-          // Digital boards: immune to highlights & translucent engine arrows
-          if (st.digitalWhite > 0.08 && st.digitalOutline > 0.015) {
-            color = 'w';
-          } else if (st.digitalDark > 0.18 && st.digitalWhite < 0.05) {
-            color = 'b';
+          // Digital boards: background-relative detection immune to theme colors, dark modes, flat sets & translucent arrows
+          if (st.fgFrac > 0.1 && st.std > 10) {
+            if (st.fgP75Lum > 148 || st.fgBrightFrac > Math.max(0.06, st.fgDarkFrac * 1.15)) {
+              color = 'w';
+            } else if (st.fgDarkFrac > 0.08 || st.fgMedianLum < 120) {
+              color = 'b';
+            }
           }
         }
 
@@ -724,10 +818,16 @@
       }
     }
 
+    const isFlipped = detectFlippedOrientation(grid);
+    if (isFlipped) {
+      grid = flipGrid180(grid);
+    }
+
     const placement = gridToFenPlacement(grid);
     const castling = inferCastling(grid);
     return {
       fen: placement + ' w ' + castling + ' - 0 1',
+      orientation: isFlipped ? 'b' : 'w',
       mode: isHatched ? 'Printed / Hatched Diagram OCR' : 'Digital Board OCR',
       bounds,
     };
@@ -750,14 +850,30 @@
     });
   }
 
+  function isValidFenPlacement(fenStr) {
+    const parts = String(fenStr || '').trim().split(/\s+/);
+    if (parts.length < 2) return false;
+    const rows = parts[0].split('/');
+    if (rows.length !== 8) return false;
+    for (const row of rows) {
+      let count = 0;
+      for (const ch of row) {
+        if (/\d/.test(ch)) count += Number(ch);
+        else if (/^[pnbrqkPNBRQK]$/.test(ch)) count += 1;
+        else return false;
+      }
+      if (count !== 8) return false;
+    }
+    return parts[1] === 'w' || parts[1] === 'b';
+  }
+
   async function recognizeDataUrlWithGemini(dataUrl, apiKey) {
     const base64 = dataUrl.split(',')[1] || '';
     const mimeMatch = dataUrl.match(/^data:([^;]+);/);
     const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
 
     const url =
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' +
-      encodeURIComponent(apiKey.trim());
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 
     const body = {
       contents: [
@@ -765,10 +881,13 @@
           parts: [
             {
               text:
-                'Transcribe the chessboard diagram in this image into an exact 8-rank FEN string. ' +
-                'Look carefully at every square from rank 8 (top) to rank 1 (bottom), white pieces uppercase PNBRQK, black pieces lowercase pnbrqk. ' +
-                'If there is an upward arrow or white indicator, side to move is "w"; if downward arrow or black dot/indicator, "b" (default "w"). ' +
-                'Reply ONLY with JSON: {"fen":"<piece_placement> <w|b> <castling> - 0 1"}',
+                'Transcribe the chessboard diagram in this image into an exact standard White-perspective FEN string. ' +
+                'First check board coordinates (a-h files along bottom/top, 1-8 ranks along left/right) and starting piece positions to determine perspective: ' +
+                'if rank 1 / White pieces are at the bottom ("w" perspective), top-to-bottom is rank 8 to rank 1 and left-to-right is a to h; ' +
+                'if rank 8 / Black pieces are at the bottom ("b" perspective, i.e., a1 is top-right and h8 is bottom-left), mentally rotate 180 degrees so the output FEN is ALWAYS standard rank 8 (top) to rank 1 (bottom), a-file to h-file. ' +
+                'Use uppercase PNBRQK for white pieces and lowercase pnbrqk for black pieces. ' +
+                'If there is an upward arrow or white turn indicator, side to move is "w"; if downward arrow or black dot/indicator, "b" (default "w"). ' +
+                'Reply ONLY with JSON: {"fen":"<piece_placement> <w|b> <castling> - 0 1","orientation":"w"|"b"}',
             },
             {
               inline_data: {
@@ -787,7 +906,10 @@
 
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey.trim(),
+      },
       body: JSON.stringify(body),
     });
     if (!res.ok) {
@@ -795,7 +917,7 @@
       throw new Error('Gemini API error (' + res.status + '): ' + errText.slice(0, 140));
     }
     const json = await res.json();
-    const text =
+    const rawText =
       (json.candidates &&
         json.candidates[0] &&
         json.candidates[0].content &&
@@ -803,12 +925,26 @@
         json.candidates[0].content.parts[0] &&
         json.candidates[0].content.parts[0].text) ||
       '';
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed.fen !== 'string') {
+    const cleaned = rawText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    if (!cleaned) {
+      throw new Error('Vision model returned an empty response.');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (_) {
+      throw new Error('Vision model returned malformed JSON.');
+    }
+    if (!parsed || typeof parsed.fen !== 'string' || !isValidFenPlacement(parsed.fen)) {
       throw new Error('Vision model did not return a valid FEN.');
     }
     return {
       fen: parsed.fen.trim(),
+      orientation: parsed.orientation === 'b' ? 'b' : 'w',
       mode: 'Gemini Vision Diagram Scanner',
     };
   }

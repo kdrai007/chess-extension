@@ -4,9 +4,31 @@
 const DEFAULT_HOST_NAME = "com.gambitlens.stockfish";
 let nativePort = null;
 let currentHostName = DEFAULT_HOST_NAME;
+let activeStockfishPath = '';
 let engineReady = false;
-let pendingCommands = [];
+let isSearching = false;
+let stoppingSearch = false;
+let waitingReadyForOptions = false;
+let lastOptions = { threads: null, hashMb: null, multiPv: null };
+let queuedAnalysis = null;
+let pendingGoAfterReady = null;
+let currentSearchId = null;
+let pendingUciCommands = [];
 const pendingScanResolvers = new Map();
+
+const cropStorage = chrome.storage.session || chrome.storage.local;
+
+function resetEngineState() {
+  engineReady = false;
+  isSearching = false;
+  stoppingSearch = false;
+  waitingReadyForOptions = false;
+  lastOptions = { threads: null, hashMb: null, multiPv: null };
+  queuedAnalysis = null;
+  pendingGoAfterReady = null;
+  currentSearchId = null;
+  pendingUciCommands = [];
+}
 
 function configureSidePanel() {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -59,14 +81,14 @@ function broadcast(message) {
   chrome.runtime.sendMessage(message).catch(() => {});
 }
 
-function flushPendingCommands(stockfishPath) {
+function flushPendingUci() {
   if (!nativePort || !engineReady) return;
-  while (pendingCommands.length > 0) {
-    const item = pendingCommands.shift();
+  while (pendingUciCommands.length > 0) {
+    const cmd = pendingUciCommands.shift();
     try {
       nativePort.postMessage({
-        command: item.command,
-        stockfishPath: item.stockfishPath || stockfishPath,
+        command: cmd,
+        stockfishPath: activeStockfishPath,
       });
     } catch (_) {
       break;
@@ -74,15 +96,81 @@ function flushPendingCommands(stockfishPath) {
   }
 }
 
+function launchSearch(req) {
+  if (!nativePort || !engineReady || !req) return;
+  currentSearchId = req.searchId || Date.now();
+  isSearching = true;
+  stoppingSearch = false;
+  try {
+    nativePort.postMessage({ command: 'position fen ' + req.fen, stockfishPath: activeStockfishPath });
+    nativePort.postMessage({ command: 'go depth ' + (req.depth || 18), stockfishPath: activeStockfishPath });
+  } catch (_) {
+    isSearching = false;
+    currentSearchId = null;
+  }
+}
+
+function startQueuedAnalysis() {
+  if (!nativePort || !engineReady || isSearching || stoppingSearch || waitingReadyForOptions || !queuedAnalysis) {
+    return;
+  }
+  const req = queuedAnalysis;
+  queuedAnalysis = null;
+
+  const threads = req.threads || 4;
+  const hashMb = req.hashMb || 256;
+  const multiPv = req.multiPv || 3;
+
+  const optionCmds = [];
+  if (lastOptions.threads !== threads) {
+    optionCmds.push('setoption name Threads value ' + threads);
+    lastOptions.threads = threads;
+  }
+  if (lastOptions.hashMb !== hashMb) {
+    optionCmds.push('setoption name Hash value ' + hashMb);
+    lastOptions.hashMb = hashMb;
+  }
+  if (lastOptions.multiPv !== multiPv) {
+    optionCmds.push('setoption name MultiPV value ' + multiPv);
+    lastOptions.multiPv = multiPv;
+  }
+
+  if (optionCmds.length > 0) {
+    pendingGoAfterReady = req;
+    waitingReadyForOptions = true;
+    try {
+      for (const command of optionCmds) {
+        nativePort.postMessage({ command, stockfishPath: activeStockfishPath });
+      }
+      nativePort.postMessage({ command: 'isready', stockfishPath: activeStockfishPath });
+    } catch (_) {
+      waitingReadyForOptions = false;
+      pendingGoAfterReady = null;
+    }
+  } else {
+    launchSearch(req);
+  }
+}
+
 function connectNativeStockfish(hostName, stockfishPath) {
   const targetHost = hostName || DEFAULT_HOST_NAME;
+  const nextPath = String(stockfishPath || '').trim();
+
   if (nativePort && currentHostName === targetHost) {
+    if (nextPath !== activeStockfishPath) {
+      activeStockfishPath = nextPath;
+      resetEngineState();
+      try {
+        nativePort.postMessage({ command: 'uci', stockfishPath: activeStockfishPath });
+      } catch (_) {}
+    }
     return nativePort;
   }
+
   disconnectNativeStockfish();
   currentHostName = targetHost;
-  engineReady = false;
-  pendingCommands = [];
+  activeStockfishPath = nextPath;
+  resetEngineState();
 
   try {
     nativePort = chrome.runtime.connectNative(currentHostName);
@@ -115,16 +203,46 @@ function connectNativeStockfish(hostName, stockfishPath) {
         return;
       }
       if (typeof msg.line === 'string') {
-        if (msg.line === 'uciok') {
-          nativePort.postMessage({ command: 'isready', stockfishPath });
-        } else if (msg.line === 'readyok') {
+        const line = msg.line;
+        if (line === 'uciok') {
+          nativePort.postMessage({ command: 'isready', stockfishPath: activeStockfishPath });
+        } else if (line === 'readyok') {
           engineReady = true;
-          broadcast({ type: 'NATIVE_STATUS', connected: true, hostName: currentHostName });
-          flushPendingCommands(stockfishPath);
+          if (waitingReadyForOptions) {
+            waitingReadyForOptions = false;
+            if (queuedAnalysis) {
+              pendingGoAfterReady = null;
+              startQueuedAnalysis();
+            } else if (pendingGoAfterReady) {
+              const req = pendingGoAfterReady;
+              pendingGoAfterReady = null;
+              launchSearch(req);
+            }
+          } else {
+            broadcast({ type: 'NATIVE_STATUS', connected: true, hostName: currentHostName });
+            flushPendingUci();
+            startQueuedAnalysis();
+          }
+        } else if (line.startsWith('bestmove ')) {
+          const activeId = currentSearchId;
+          isSearching = false;
+          stoppingSearch = false;
+          currentSearchId = null;
+          if (activeId !== null && !queuedAnalysis && !pendingGoAfterReady) {
+            broadcast({ type: 'STOCKFISH_LINE', line, searchId: activeId });
+          }
+          if (queuedAnalysis) {
+            startQueuedAnalysis();
+          }
+        } else if (line.startsWith('info ')) {
+          if (currentSearchId !== null && !stoppingSearch && !queuedAnalysis) {
+            broadcast({ type: 'STOCKFISH_LINE', line, searchId: currentSearchId });
+          }
+        } else {
+          broadcast({ type: 'STOCKFISH_LINE', line, searchId: currentSearchId });
         }
-        broadcast({ type: 'STOCKFISH_LINE', line: msg.line });
       } else if (msg.error) {
-        engineReady = false;
+        resetEngineState();
         broadcast({
           type: 'NATIVE_STATUS',
           connected: false,
@@ -139,8 +257,7 @@ function connectNativeStockfish(hostName, stockfishPath) {
         ? chrome.runtime.lastError.message
         : 'Native host disconnected';
       nativePort = null;
-      engineReady = false;
-      pendingCommands = [];
+      resetEngineState();
       for (const [id, resolver] of pendingScanResolvers.entries()) {
         pendingScanResolvers.delete(id);
         resolver({ ok: false, error: err });
@@ -153,11 +270,11 @@ function connectNativeStockfish(hostName, stockfishPath) {
       });
     });
 
-    nativePort.postMessage({ command: 'uci', stockfishPath });
+    nativePort.postMessage({ command: 'uci', stockfishPath: activeStockfishPath });
     return nativePort;
   } catch (err) {
     nativePort = null;
-    engineReady = false;
+    resetEngineState();
     broadcast({
       type: 'NATIVE_STATUS',
       connected: false,
@@ -176,8 +293,7 @@ function disconnectNativeStockfish() {
     } catch (_) {}
     nativePort = null;
   }
-  engineReady = false;
-  pendingCommands = [];
+  resetEngineState();
 }
 
 function isRestrictedUrl(url) {
@@ -192,7 +308,7 @@ function isRestrictedUrl(url) {
   );
 }
 
-async function scanActiveTab(tabId, selectionText) {
+async function scanActiveTab(tabId, selectionText, preferPgn = false) {
   let targetTab = null;
   if (tabId) {
     try {
@@ -214,22 +330,66 @@ async function scanActiveTab(tabId, selectionText) {
   }
 
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId: targetTab.id },
-      files: ['content.js'],
-    });
-    const result = await chrome.tabs.sendMessage(targetTab.id, {
-      type: 'SCAN_CHESS_PAGE',
-      selectionText: selectionText || '',
-    });
-    if (result && result.ok && result.data) {
+    let injections = [];
+    try {
+      injections = await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id, allFrames: true },
+        files: ['content.js'],
+      });
+    } catch (_) {
+      injections = await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        files: ['content.js'],
+      });
+    }
+
+    const frameIds = Array.from(
+      new Set(
+        (injections || [])
+          .map((inj) => inj.frameId)
+          .filter((fid) => typeof fid === 'number')
+      )
+    ).sort((a, b) => a - b);
+    if (frameIds.length === 0) frameIds.push(0);
+
+    let bestResult = null;
+    for (const frameId of frameIds) {
+      let res = null;
+      try {
+        res = await chrome.tabs.sendMessage(
+          targetTab.id,
+          {
+            type: 'SCAN_CHESS_PAGE',
+            selectionText: frameId === 0 ? selectionText || '' : '',
+            preferPgn: Boolean(preferPgn),
+          },
+          { frameId }
+        );
+      } catch (_) {
+        continue;
+      }
+      if (res && res.ok && res.data) {
+        const det = String(res.data.detector || '');
+        const isPageTextFallback = det.startsWith('Page Text');
+        if (!isPageTextFallback) {
+          bestResult = res;
+          break;
+        }
+        if (!bestResult) {
+          bestResult = res;
+        }
+      }
+    }
+
+    if (bestResult && bestResult.ok && bestResult.data) {
       // Persist latest scan so cold-opened Side Panel never misses the payload
       await chrome.storage.local.set({
-        gambitlens_last_scan: { ...result.data, scannedAt: Date.now() },
+        gambitlens_last_scan: { ...bestResult.data, scannedAt: Date.now() },
       });
-      broadcast({ type: 'SCANNED_POSITION', payload: result.data });
+      broadcast({ type: 'SCANNED_POSITION', payload: bestResult.data });
+      return bestResult;
     }
-    return result || { ok: false, error: 'No response from webpage scanner.' };
+    return { ok: false, error: 'No chessboard or FEN found on this page.' };
   } catch (err) {
     return { ok: false, error: 'Unable to scan this page: ' + String(err) };
   }
@@ -275,7 +435,7 @@ async function startRegionScan(tabId) {
     site,
     title: targetTab.title || 'Book Diagram Scan',
   };
-  await chrome.storage.local.set({ gambitlens_pending_crop: pendingCrop });
+  await cropStorage.set({ gambitlens_pending_crop: pendingCrop }).catch(() => {});
 
   if (!isRestrictedUrl(targetTab.url || '')) {
     try {
@@ -300,9 +460,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === 'gambitlens-scan-region') {
     await startRegionScan(tab && tab.id);
   } else if (info.menuItemId === 'gambitlens-analyze-selection') {
-    await scanActiveTab(tab && tab.id, info.selectionText || '');
+    await scanActiveTab(tab && tab.id, info.selectionText || '', false);
+  } else if (info.menuItemId === 'gambitlens-extract-pgn') {
+    await scanActiveTab(tab && tab.id, '', true);
   } else {
-    await scanActiveTab(tab && tab.id, '');
+    await scanActiveTab(tab && tab.id, '', false);
   }
 });
 
@@ -314,6 +476,13 @@ chrome.commands.onCommand.addListener(async (command) => {
       chrome.sidePanel.open({ windowId: activeTab.windowId }).catch(() => {});
     }
     await scanActiveTab(activeTab && activeTab.id, '');
+  } else if (command === 'scan-region') {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const activeTab = tabs[0];
+    if (activeTab && activeTab.windowId && chrome.sidePanel && chrome.sidePanel.open) {
+      chrome.sidePanel.open({ windowId: activeTab.windowId }).catch(() => {});
+    }
+    await startRegionScan(activeTab && activeTab.id);
   } else if (command === 'toggle-engine') {
     broadcast({ type: 'COMMAND_TOGGLE_ENGINE' });
   } else if (command === 'flip-board') {
@@ -345,23 +514,27 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       sendResponse({ ok: false, error: 'Native Stockfish host is not connected.' });
       return true;
     }
-    const cmds = [
-      'stop',
-      'setoption name Threads value ' + (request.threads || 4),
-      'setoption name Hash value ' + (request.hashMb || 256),
-      'setoption name MultiPV value ' + (request.multiPv || 3),
-      'position fen ' + request.fen,
-      'go depth ' + (request.depth || 18),
-    ];
+    queuedAnalysis = {
+      fen: request.fen,
+      depth: request.depth || 18,
+      multiPv: request.multiPv || 3,
+      threads: request.threads || 4,
+      hashMb: request.hashMb || 256,
+      searchId: request.searchId || Date.now(),
+    };
+    currentSearchId = null;
+    pendingGoAfterReady = null;
     if (engineReady) {
-      for (const command of cmds) {
-        port.postMessage({ command, stockfishPath: request.stockfishPath });
+      if (isSearching) {
+        if (!stoppingSearch) {
+          stoppingSearch = true;
+          try {
+            port.postMessage({ command: 'stop', stockfishPath: activeStockfishPath });
+          } catch (_) {}
+        }
+      } else if (!waitingReadyForOptions) {
+        startQueuedAnalysis();
       }
-    } else {
-      pendingCommands = cmds.map((command) => ({
-        command,
-        stockfishPath: request.stockfishPath,
-      }));
     }
     sendResponse({ ok: true });
     return true;
@@ -373,10 +546,20 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       sendResponse({ ok: false, error: 'Native Stockfish host is not connected.' });
       return true;
     }
-    if (engineReady || request.command === 'stop' || request.command === 'uci') {
-      port.postMessage({ command: request.command, stockfishPath: request.stockfishPath });
+    if (request.command === 'stop') {
+      queuedAnalysis = null;
+      pendingGoAfterReady = null;
+      currentSearchId = null;
+      if (engineReady && isSearching && !stoppingSearch) {
+        stoppingSearch = true;
+        try {
+          port.postMessage({ command: 'stop', stockfishPath: activeStockfishPath });
+        } catch (_) {}
+      }
+    } else if (engineReady || request.command === 'uci') {
+      port.postMessage({ command: request.command, stockfishPath: activeStockfishPath });
     } else {
-      pendingCommands.push({ command: request.command, stockfishPath: request.stockfishPath });
+      pendingUciCommands.push(request.command);
     }
     sendResponse({ ok: true });
     return true;
@@ -389,7 +572,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   }
 
   if (request.type === 'TRIGGER_SCAN') {
-    scanActiveTab(null, '').then((res) => sendResponse(res));
+    scanActiveTab(null, '', false).then((res) => sendResponse(res));
     return true;
   }
 
@@ -411,7 +594,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
         pendingScanResolvers.delete(requestId);
         resolver({ ok: false, error: 'Native image scan timed out.' });
       }
-    }, 15000);
+    }, 30000);
     pendingScanResolvers.set(requestId, (payload) => {
       clearTimeout(timer);
       sendResponse(payload);
@@ -430,9 +613,9 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     if (pendingCrop && pendingCrop.dataUrl) {
       sendResponse({ dataUrl: pendingCrop.dataUrl });
     } else {
-      chrome.storage.local.get(['gambitlens_pending_crop'], (res) => {
+      cropStorage.get(['gambitlens_pending_crop'], (res) => {
         sendResponse({
-          dataUrl: res.gambitlens_pending_crop ? res.gambitlens_pending_crop.dataUrl : null,
+          dataUrl: res && res.gambitlens_pending_crop ? res.gambitlens_pending_crop.dataUrl : null,
         });
       });
     }
@@ -453,8 +636,8 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
         capturedAt: Date.now(),
       };
       pendingCrop = null;
-      chrome.storage.local.remove(['gambitlens_pending_crop']);
-      chrome.storage.local.set({ gambitlens_last_crop: payload });
+      cropStorage.remove(['gambitlens_pending_crop']).catch(() => {});
+      cropStorage.set({ gambitlens_last_crop: payload }).catch(() => {});
       broadcast({ type: 'REGION_CAPTURED', payload });
       sendResponse({ ok: true });
     };
@@ -462,8 +645,8 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     if (pendingCrop && pendingCrop.dataUrl) {
       finish(pendingCrop);
     } else {
-      chrome.storage.local.get(['gambitlens_pending_crop'], (res) => {
-        finish(res.gambitlens_pending_crop || null);
+      cropStorage.get(['gambitlens_pending_crop'], (res) => {
+        finish((res && res.gambitlens_pending_crop) || null);
       });
     }
     return true;
@@ -471,7 +654,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 
   if (request.type === 'REGION_CANCELLED') {
     pendingCrop = null;
-    chrome.storage.local.remove(['gambitlens_pending_crop']);
+    cropStorage.remove(['gambitlens_pending_crop']).catch(() => {});
     broadcast({ type: 'REGION_CANCELLED' });
     sendResponse({ ok: true });
     return true;

@@ -13,14 +13,37 @@
         <p id="status-subtitle">Native Stockfish · Ready</p>
       </div>
       <div class="header-actions">
-        <button id="btn-scan-region" class="btn-outline" title="Crop chess diagram from a PDF, book, or image">Scan Book</button>
-        <button id="btn-scan" class="btn-primary" title="Scan active tab DOM (Alt+Shift+S)">Scan Page</button>
+        <button id="btn-scan-region" class="btn-outline" title="Crop chess diagram from a PDF, book, or image (B / Alt+Shift+B)">Scan Book</button>
+        <button id="btn-scan" class="btn-primary" title="Scan active tab DOM (S / Alt+Shift+S)">Scan Page</button>
+        <button id="btn-shortcuts" class="btn-outline btn-icon" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
       </div>
     </header>
 
     <main class="sp-main">
+      <section id="shortcuts-panel" class="shortcuts-panel hidden" aria-label="Keyboard shortcuts">
+        <div class="section-head">
+          <h2>Keyboard Shortcuts</h2>
+          <button id="btn-shortcuts-close" type="button" class="link-btn">Close</button>
+        </div>
+        <div class="shortcut-grid">
+          <div class="shortcut-group-title">Global (Chrome)</div>
+          <div class="shortcut-row"><span>Scan active page</span><kbd>Alt+Shift+S</kbd></div>
+          <div class="shortcut-row"><span>Scan book / region</span><kbd>Alt+Shift+B</kbd></div>
+          <div class="shortcut-row"><span>Toggle Stockfish</span><kbd>Alt+Shift+E</kbd></div>
+          <div class="shortcut-row"><span>Flip board</span><kbd>Alt+Shift+F</kbd></div>
+          <div class="shortcut-group-title">Side Panel</div>
+          <div class="shortcut-row"><span>Prev / Next move</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+          <div class="shortcut-row"><span>First / Latest move</span><span><kbd>Home</kbd> <kbd>End</kbd></span></div>
+          <div class="shortcut-row"><span>Analyze / Pause</span><span><kbd>Space</kbd> / <kbd>A</kbd></span></div>
+          <div class="shortcut-row"><span>Flip / Turn / Edit</span><span><kbd>F</kbd> / <kbd>T</kbd> / <kbd>E</kbd></span></div>
+          <div class="shortcut-row"><span>Scan Page / Book</span><span><kbd>S</kbd> / <kbd>B</kbd></span></div>
+          <div class="shortcut-row"><span>Play PV line 1–3</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></span></div>
+          <div class="shortcut-row"><span>Paste image OCR</span><kbd>Ctrl+V</kbd></div>
+          <div class="shortcut-row"><span>Toggle this help</span><kbd>?</kbd></div>
+        </div>
+      </section>
       <section class="board-row">
-        <div class="eval-bar" aria-label="Evaluation bar">
+        <div id="eval-bar" class="eval-bar" aria-label="Evaluation bar">
           <div id="eval-white" class="eval-white" style="height: 50%"></div>
           <span id="eval-label" class="eval-label dark-text">0.00</span>
         </div>
@@ -32,21 +55,21 @@
       </section>
 
       <section class="nav-row">
-        <span id="turn-badge" class="turn-badge">White to move</span>
+        <button id="turn-badge" type="button" class="turn-badge" title="Click to toggle White / Black to move">White to move</button>
         <div class="nav-btns">
-          <button id="btn-nav-start" class="btn-nav" title="First position">|&lt;</button>
-          <button id="btn-nav-prev" class="btn-nav" title="Previous move">&lt;</button>
-          <button id="btn-nav-next" class="btn-nav" title="Next move">&gt;</button>
-          <button id="btn-nav-end" class="btn-nav" title="Latest move">&gt;|</button>
+          <button id="btn-nav-start" class="btn-nav" title="First position (Home)">|&lt;</button>
+          <button id="btn-nav-prev" class="btn-nav" title="Previous move (Left Arrow)">&lt;</button>
+          <button id="btn-nav-next" class="btn-nav" title="Next move (Right Arrow)">&gt;</button>
+          <button id="btn-nav-end" class="btn-nav" title="Latest move (End)">&gt;|</button>
         </div>
       </section>
 
       <section class="toolbar">
-        <button id="btn-analyze" class="btn-secondary">Analyze</button>
-        <button id="btn-stop" class="btn-secondary">Stop</button>
-        <button id="btn-flip" class="btn-secondary">Flip</button>
-        <button id="btn-edit" class="btn-secondary">Edit</button>
-        <button id="btn-save" class="btn-secondary">Save</button>
+        <button id="btn-analyze" class="btn-secondary" title="Start analysis (Space / A)">Analyze</button>
+        <button id="btn-stop" class="btn-secondary" title="Stop analysis (Space)">Stop</button>
+        <button id="btn-flip" class="btn-secondary" title="Flip board (F / Alt+Shift+F)">Flip</button>
+        <button id="btn-edit" class="btn-secondary" title="Board editor (E)">Edit</button>
+        <button id="btn-save" class="btn-secondary" title="Save position">Save</button>
       </section>
 
       <section id="editor-panel" class="editor-panel hidden">
@@ -54,12 +77,20 @@
           <h2>Board Editor</h2>
           <div class="btn-group">
             <button id="btn-turn-toggle" class="link-btn">Turn: White</button>
+            <button id="btn-editor-rotate" class="link-btn" title="Rotate position 180 degrees">180°</button>
             <button id="btn-editor-start" class="link-btn">Start</button>
             <button id="btn-editor-clear" class="link-btn danger">Clear</button>
             <button id="btn-editor-done" class="link-btn">Done</button>
           </div>
         </div>
         <div id="piece-palette" class="piece-palette"></div>
+        <div class="editor-castling">
+          <span class="mono-muted">Castling:</span>
+          <button type="button" class="castle-btn" data-castle="K">K</button>
+          <button type="button" class="castle-btn" data-castle="Q">Q</button>
+          <button type="button" class="castle-btn" data-castle="k">k</button>
+          <button type="button" class="castle-btn" data-castle="q">q</button>
+        </div>
       </section>
 
       <section class="panel-section">
@@ -68,7 +99,7 @@
           <button id="btn-test-host" class="link-btn">Test Native Host</button>
         </div>
         <div id="pv-list" class="pv-list">
-          <div class="empty-row">Click Scan Page, Scan Book, or move pieces on the board.</div>
+          <div class="empty-row">Click Scan Page, Scan Book, paste an image (Ctrl+V), or move pieces on the board.</div>
         </div>
       </section>
 
@@ -76,12 +107,14 @@
         <div class="section-head">
           <h2>Extracted PGN &amp; FEN</h2>
           <div class="btn-group">
+            <button id="btn-load-pgn" class="link-btn">Load PGN</button>
             <button id="btn-copy-pgn" class="link-btn">Copy PGN</button>
             <button id="btn-download-pgn" class="link-btn">.pgn</button>
             <button id="btn-copy-fen" class="link-btn">Copy FEN</button>
           </div>
         </div>
-        <textarea id="pgn-output" rows="4" readonly></textarea>
+        <div id="pgn-moves" class="pgn-moves hidden"></div>
+        <textarea id="pgn-output" rows="4" placeholder="Paste PGN here and click Load PGN"></textarea>
         <div class="fen-row">
           <input id="fen-output" type="text" placeholder="Paste FEN and click Load" />
           <button id="btn-load-fen" class="btn-inline">Load</button>
@@ -96,7 +129,7 @@
         <div class="config-grid">
           <label>
             <span>Stockfish Binary Path</span>
-            <input id="cfg-stockfish-path" type="text" />
+            <input id="cfg-stockfish-path" type="text" placeholder="Auto-detect (leave blank)" />
           </label>
           <label>
             <span>Depth</span>

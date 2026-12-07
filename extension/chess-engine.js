@@ -255,7 +255,12 @@
             } else {
               moves.push({ fr: r, fc: c, tr: r1, tc, captured: target });
             }
-          } else if (this.epSquare && rcToSq(r1, tc) === this.epSquare) {
+          } else if (
+            this.epSquare &&
+            rcToSq(r1, tc) === this.epSquare &&
+            !target &&
+            this.grid[r][tc] === (color === 'w' ? 'p' : 'P')
+          ) {
             moves.push({
               fr: r,
               fc: c,
@@ -406,12 +411,13 @@
       return out;
     }
 
-    _formatSan(move, allMoves) {
-      if (move.castle === 'K') return 'O-O';
-      if (move.castle === 'Q') return 'O-O-O';
-
+    _formatSan(move, allMoves, skipCheckSuffix = false) {
       let san = '';
-      if (move.piece === 'p') {
+      if (move.castle === 'K') {
+        san = 'O-O';
+      } else if (move.castle === 'Q') {
+        san = 'O-O-O';
+      } else if (move.piece === 'p') {
         if (move.captured) {
           san += FILES[move.fc] + 'x';
         }
@@ -442,11 +448,13 @@
         san += move.to;
       }
 
-      // Check / Checkmate suffix
-      const test = new ChessEngine(this.fen());
-      test._commitMove(move);
-      if (test.inCheck()) {
-        san += test.legalMoves().length === 0 ? '#' : '+';
+      if (!skipCheckSuffix) {
+        // Check / Checkmate suffix
+        const test = new ChessEngine(this.fen());
+        test._commitMove(move);
+        if (test.inCheck()) {
+          san += test.legalMoves().length === 0 ? '#' : '+';
+        }
       }
       return san;
     }
@@ -520,29 +528,72 @@
       };
     }
 
-    moveSan(sanStr) {
-      const clean = String(sanStr || '')
-        .trim()
+    _normalizeSanInput(sanStr) {
+      let s = String(sanStr || '').trim();
+      if (!s) return '';
+      s = s
+        .replace(/[♔♚]/g, 'K')
+        .replace(/[♕♛]/g, 'Q')
+        .replace(/[♖♜]/g, 'R')
+        .replace(/[♗♝]/g, 'B')
+        .replace(/[♘♞]/g, 'N')
+        .replace(/[♙♟]/g, '')
+        .replace(/\s*e\.p\.$/i, '')
         .replace(/[+#?!]+$/g, '')
-        .replace(/0-0-0/g, 'O-O-O')
-        .replace(/0-0/g, 'O-O');
+        .replace(/\s*e\.p\.$/i, '')
+        .trim();
+      if (/^[0o]-[0o]-[0o]$/i.test(s)) return 'O-O-O';
+      if (/^[0o]-[0o]$/i.test(s)) return 'O-O';
+      s = s.replace(/^([^=]*[a-h][18])=?([qrbnQRBN])$/, (_, head, pr) => head + '=' + pr.toUpperCase());
+      return s;
+    }
+
+    moveSan(sanStr) {
+      const clean = this._normalizeSanInput(sanStr);
       if (!clean) return null;
 
       const all = this.legalMoves();
+      let matched = null;
       for (const m of all) {
-        const candidate = this._formatSan(m, all).replace(/[+#?!]+$/g, '');
-        if (candidate === clean) {
-          const fullSan = this._formatSan(m, all);
-          this._commitMove(m);
-          return {
-            ...m,
-            san: fullSan,
-            uci: m.from + m.to + (m.promotion || ''),
-            fen: this.fen(),
-          };
+        if (this._formatSan(m, all, true) === clean) {
+          matched = m;
+          break;
         }
       }
-      return null;
+
+      if (!matched) {
+        const parsed = clean.match(/^([KQRBN])?([a-h])?([1-8])?([-x])?([a-h][1-8])(?:=([QRBN]))?$/);
+        if (parsed) {
+          const piece = (parsed[1] || 'p').toLowerCase();
+          const fromFile = parsed[2] || null;
+          const fromRank = parsed[3] || null;
+          const isCapture = parsed[4] === 'x';
+          const to = parsed[5];
+          const promo = parsed[6] ? parsed[6].toLowerCase() : null;
+          const candidates = all.filter((m) => {
+            if (m.piece !== piece || m.to !== to) return false;
+            if (fromFile && m.from[0] !== fromFile) return false;
+            if (fromRank && m.from[1] !== fromRank) return false;
+            if (isCapture && !m.captured) return false;
+            if (Boolean(m.promotion) !== Boolean(promo)) return false;
+            if (promo && m.promotion !== promo) return false;
+            return true;
+          });
+          if (candidates.length === 1) {
+            matched = candidates[0];
+          }
+        }
+      }
+
+      if (!matched) return null;
+      const fullSan = this._formatSan(matched, all, false);
+      this._commitMove(matched);
+      return {
+        ...matched,
+        san: fullSan,
+        uci: matched.from + matched.to + (matched.promotion || ''),
+        fen: this.fen(),
+      };
     }
 
     checkedKingSquare() {

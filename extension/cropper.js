@@ -5,6 +5,13 @@ const boxEl = document.getElementById('box');
 let startX = 0;
 let startY = 0;
 let dragging = false;
+let completed = false;
+
+function cancelAndClose() {
+  if (completed) return;
+  completed = true;
+  chrome.runtime.sendMessage({ type: 'REGION_CANCELLED' }, () => window.close());
+}
 
 chrome.runtime.sendMessage({ type: 'CROPPER_GET_IMAGE' }, (res) => {
   if (res && res.dataUrl) {
@@ -12,9 +19,21 @@ chrome.runtime.sendMessage({ type: 'CROPPER_GET_IMAGE' }, (res) => {
   }
 });
 
-document.getElementById('btn-cancel').addEventListener('click', () => {
-  chrome.runtime.sendMessage({ type: 'REGION_CANCELLED' }, () => window.close());
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    cancelAndClose();
+  }
 });
+
+window.addEventListener('beforeunload', () => {
+  if (!completed) {
+    completed = true;
+    chrome.runtime.sendMessage({ type: 'REGION_CANCELLED' }).catch(() => {});
+  }
+});
+
+document.getElementById('btn-cancel').addEventListener('click', cancelAndClose);
 
 wrapEl.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
@@ -53,8 +72,12 @@ window.addEventListener('mouseup', (e) => {
   const y = Math.min(startY, cy);
   const w = Math.abs(cx - startX);
   const h = Math.abs(cy - startY);
-  if (w < 32 || h < 32) return;
+  if (w < 32 || h < 32) {
+    boxEl.style.display = 'none';
+    return;
+  }
 
+  completed = true;
   const scaleX = imgEl.naturalWidth / r.width;
   const scaleY = imgEl.naturalHeight / r.height;
   chrome.runtime.sendMessage(

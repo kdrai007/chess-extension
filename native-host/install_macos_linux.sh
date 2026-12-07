@@ -2,7 +2,7 @@
 set -euo pipefail
 
 HOST_NAME="com.gambitlens.stockfish"
-EXT_ID="${1:-nidhipagdiggibmkhcadgfhjgmccklci}"
+EXT_ID="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EXT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 if [[ -f "$EXT_ROOT/extension/manifest.json" && ! -f "$EXT_ROOT/manifest.json" ]]; then
@@ -10,10 +10,10 @@ if [[ -f "$EXT_ROOT/extension/manifest.json" && ! -f "$EXT_ROOT/manifest.json" ]
 fi
 BRIDGE_PATH="$SCRIPT_DIR/stockfish_host.py"
 
-if [[ "$EXT_ID" == "abcdefghijklmnopqrstuvwxyzabcdef" || "$EXT_ID" == "REPLACE_WITH_YOUR_EXTENSION_ID" ]]; then
-  echo "Warning: Using placeholder Extension ID ($EXT_ID)."
-  echo "Pass your real 32-char ID from chrome://extensions as an argument:"
-  echo "  bash native-host/install_macos_linux.sh <YOUR_EXTENSION_ID>"
+if [[ -z "$EXT_ID" || "$EXT_ID" == "abcdefghijklmnopqrstuvwxyzabcdef" || "$EXT_ID" == "REPLACE_WITH_YOUR_EXTENSION_ID" ]]; then
+  echo "Usage: bash native-host/install_macos_linux.sh <YOUR_32_CHAR_EXTENSION_ID>"
+  echo "Copy your Extension ID from chrome://extensions (Developer Mode) and pass it as the first argument."
+  exit 1
 fi
 
 # Ensure readable permissions for Linux Chrome sandboxed renderer & executable host script
@@ -25,21 +25,34 @@ fi
 chmod 644 "$EXT_ROOT/"*.json "$EXT_ROOT/"*.html "$EXT_ROOT/"*.css "$EXT_ROOT/"*.js 2>/dev/null || true
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  TARGET_DIRS=(
-    "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
-    "$HOME/Library/Application Support/Chromium/NativeMessagingHosts"
-    "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+  BROWSER_PARENTS=(
+    "$HOME/Library/Application Support/Google/Chrome"
+    "$HOME/Library/Application Support/Chromium"
+    "$HOME/Library/Application Support/BraveSoftware/Brave-Browser"
   )
+  DEFAULT_PARENT="$HOME/Library/Application Support/Google/Chrome"
 else
-  TARGET_DIRS=(
-    "$HOME/.config/google-chrome/NativeMessagingHosts"
-    "$HOME/.config/google-chrome-beta/NativeMessagingHosts"
-    "$HOME/.config/chromium/NativeMessagingHosts"
-    "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
-    "$HOME/.config/vivaldi/NativeMessagingHosts"
-    "$HOME/.config/microsoft-edge/NativeMessagingHosts"
-    "$HOME/snap/chromium/common/chromium/NativeMessagingHosts"
+  BROWSER_PARENTS=(
+    "$HOME/.config/google-chrome"
+    "$HOME/.config/google-chrome-beta"
+    "$HOME/.config/chromium"
+    "$HOME/.config/BraveSoftware/Brave-Browser"
+    "$HOME/.config/vivaldi"
+    "$HOME/.config/microsoft-edge"
+    "$HOME/snap/chromium/common/chromium"
   )
+  DEFAULT_PARENT="$HOME/.config/google-chrome"
+fi
+
+TARGET_DIRS=()
+for PARENT in "${BROWSER_PARENTS[@]}"; do
+  if [[ -d "$PARENT" ]]; then
+    TARGET_DIRS+=("$PARENT/NativeMessagingHosts")
+  fi
+done
+
+if [[ ${#TARGET_DIRS[@]} -eq 0 ]]; then
+  TARGET_DIRS=("$DEFAULT_PARENT/NativeMessagingHosts")
 fi
 
 for DIR in "${TARGET_DIRS[@]}"; do
@@ -70,13 +83,16 @@ if [[ -z "$STOCKFISH_BIN" ]]; then
 fi
 
 if [[ -f "$SCRIPT_DIR/requirements.txt" ]]; then
-  if [[ ! -x "$SCRIPT_DIR/.venv/bin/python3" ]]; then
+  if [[ ! -x "$SCRIPT_DIR/.venv/bin/python3" ]] || ! "$SCRIPT_DIR/.venv/bin/python3" -c "import chessimg2pos" 2>/dev/null; then
+    echo "Installing Python dependencies for ONNX board scanning..."
     if command -v uv >/dev/null 2>&1; then
-      uv venv "$SCRIPT_DIR/.venv"
-      uv pip install --python "$SCRIPT_DIR/.venv/bin/python3" -r "$SCRIPT_DIR/requirements.txt"
+      [[ -x "$SCRIPT_DIR/.venv/bin/python3" ]] || uv venv "$SCRIPT_DIR/.venv"
+      uv pip install --python "$SCRIPT_DIR/.venv/bin/python3" -r "$SCRIPT_DIR/requirements.txt" || \
+        echo "Warning: Failed to install ONNX dependencies via uv. Book OCR will fall back to local JS OCR."
     elif command -v python3 >/dev/null 2>&1; then
-      python3 -m venv "$SCRIPT_DIR/.venv"
-      "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" || true
+      [[ -x "$SCRIPT_DIR/.venv/bin/python3" ]] || python3 -m venv "$SCRIPT_DIR/.venv"
+      "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" || \
+        echo "Warning: Failed to install ONNX dependencies via pip. Book OCR will fall back to local JS OCR."
     fi
   fi
 fi

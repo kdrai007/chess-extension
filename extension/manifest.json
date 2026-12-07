@@ -42,6 +42,13 @@
       },
       "description": "Scan chess position from active webpage into Side Panel"
     },
+    "scan-region": {
+      "suggested_key": {
+        "default": "Alt+Shift+B",
+        "mac": "Alt+Shift+B"
+      },
+      "description": "Scan chess diagram region from Book, PDF, or image"
+    },
     "toggle-engine": {
       "suggested_key": {
         "default": "Alt+Shift+E",

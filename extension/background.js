@@ -15,8 +15,15 @@ let pendingGoAfterReady = null;
 let currentSearchId = null;
 let pendingUciCommands = [];
 const pendingScanResolvers = new Map();
+let activeSidePanelTabId = null;
 
 const cropStorage = chrome.storage.session || chrome.storage.local;
+
+cropStorage.get(['gambitlens_panel_tab_id']).then((res) => {
+  if (typeof res?.gambitlens_panel_tab_id === 'number') {
+    activeSidePanelTabId = res.gambitlens_panel_tab_id;
+  }
+}).catch(() => {});
 
 function resetEngineState() {
   engineReady = false;
@@ -30,13 +37,59 @@ function resetEngineState() {
   pendingUciCommands = [];
 }
 
-function configureSidePanel() {
+function configurePanelBehavior() {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
-    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
   }
+}
+
+function disableGlobalSidePanel() {
+  configurePanelBehavior();
   if (chrome.sidePanel && chrome.sidePanel.setOptions) {
-    chrome.sidePanel.setOptions({ path: 'sidepanel.html', enabled: true }).catch(() => {});
+    // Disable globally so the Side Panel only appears on the single tab where it was opened
+    chrome.sidePanel.setOptions({ enabled: false }).catch(() => {});
   }
+}
+
+function openSidePanelForTab(tabId) {
+  if (!tabId || !chrome.sidePanel) return;
+  const memPrev = activeSidePanelTabId;
+  activeSidePanelTabId = tabId;
+
+  if (memPrev && memPrev !== tabId && chrome.sidePanel.setOptions) {
+    chrome.sidePanel.setOptions({ tabId: memPrev, enabled: false }).catch(() => {});
+  }
+  if (chrome.sidePanel.setOptions) {
+    chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true }).catch(() => {});
+  }
+  if (chrome.sidePanel.open) {
+    chrome.sidePanel.open({ tabId }).catch(() => {});
+  }
+
+  cropStorage.get(['gambitlens_panel_tab_id']).then((res) => {
+    const storedPrev = res && res.gambitlens_panel_tab_id;
+    if (typeof storedPrev === 'number' && storedPrev !== tabId && storedPrev !== memPrev && chrome.sidePanel.setOptions) {
+      chrome.sidePanel.setOptions({ tabId: storedPrev, enabled: false }).catch(() => {});
+    }
+    cropStorage.set({ gambitlens_panel_tab_id: tabId }).catch(() => {});
+  }).catch(() => {});
+}
+
+if (chrome.action && chrome.action.onClicked) {
+  chrome.action.onClicked.addListener((tab) => {
+    if (tab && tab.id) {
+      openSidePanelForTab(tab.id);
+    }
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    if (tabId === activeSidePanelTabId) {
+      activeSidePanelTabId = null;
+      cropStorage.remove(['gambitlens_panel_tab_id']).catch(() => {});
+    }
+  });
 }
 
 function registerContextMenus() {
@@ -64,16 +117,16 @@ function registerContextMenus() {
   });
 }
 
-// Configure Side Panel immediately on service worker wake-up, install, and browser startup
-configureSidePanel();
+// Configure Side Panel behavior on service worker wake-up, and disable globally on install/startup
+configurePanelBehavior();
 
 chrome.runtime.onInstalled.addListener(() => {
-  configureSidePanel();
+  disableGlobalSidePanel();
   registerContextMenus();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  configureSidePanel();
+  disableGlobalSidePanel();
   registerContextMenus();
 });
 
@@ -454,8 +507,8 @@ async function startRegionScan(tabId) {
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (tab && tab.windowId && chrome.sidePanel && chrome.sidePanel.open) {
-    chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+  if (tab && tab.id) {
+    openSidePanelForTab(tab.id);
   }
   if (info.menuItemId === 'gambitlens-scan-region') {
     await startRegionScan(tab && tab.id);
@@ -472,15 +525,15 @@ chrome.commands.onCommand.addListener(async (command) => {
   if (command === 'scan-page') {
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const activeTab = tabs[0];
-    if (activeTab && activeTab.windowId && chrome.sidePanel && chrome.sidePanel.open) {
-      chrome.sidePanel.open({ windowId: activeTab.windowId }).catch(() => {});
+    if (activeTab && activeTab.id) {
+      openSidePanelForTab(activeTab.id);
     }
     await scanActiveTab(activeTab && activeTab.id, '');
   } else if (command === 'scan-region') {
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const activeTab = tabs[0];
-    if (activeTab && activeTab.windowId && chrome.sidePanel && chrome.sidePanel.open) {
-      chrome.sidePanel.open({ windowId: activeTab.windowId }).catch(() => {});
+    if (activeTab && activeTab.id) {
+      openSidePanelForTab(activeTab.id);
     }
     await startRegionScan(activeTab && activeTab.id);
   } else if (command === 'toggle-engine') {

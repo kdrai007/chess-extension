@@ -1,0 +1,4336 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+extension/
+  icons/
+    icon128.png
+    icon16.png
+    icon48.png
+  background.js
+  board-ocr.js
+  chess-engine.js
+  content.js
+  crop-overlay.js
+  cropper.html
+  cropper.js
+  manifest.json
+  sidepanel.css
+  sidepanel.html
+  sidepanel.js
+native-host/
+  com.gambitlens.stockfish.json
+  install_macos_linux.sh
+  install_windows.bat
+  requirements.txt
+  stockfish_host.bat
+  stockfish_host.py
+.gitignore
+README.md
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="extension/board-ocr.js">
+// GambitLens — Local Canvas Chessboard & Book/PDF Diagram Recognizer + Optional Gemini Vision
+// Exposed on window.GambitBoardOCR (and module.exports for Node testing).
+
+((root) => {
+  const PIECE_TYPES = ['P', 'N', 'B', 'R', 'Q', 'K'];
+  const TEMPLATE_HEX = {
+    P: '000000000000001000007c00007c00007c00007c0000fe0001ff0001ff0001ff0001ff0000fe0001fe0003ff8003ff8007ffc007ffc00fffe00fffe00fffe00fffe0000000000000',
+    R: '000000000000073ce0073ce007ffe007ffe007ffe003ffc003ffc003ffc003ffc003ffc003ffc003ffc003ffc003ffc007ffe007ffe007ffe01ffff81ffff80ffff0000000000000',
+    N: '00000000000000100001b00001fc0001ff8003ffc007ffe007ffe00ffff00ffff01ffff81ffff83fcff83f9ff81f1ffc0e3ffc007ffc00fffc00fffc01fffc00fffc000000000000',
+    B: '000000000000001800003c00003c00003c00007e0000ff0001ff8001ff8001ff8001ff8001ff8000ff0000ff0001ff8001ff8001ff8000ff001ffff03ffffc180018000000000000',
+    Q: '00000000000000000000180001bd801bffd83f99fc3d99bc1d99b80ddbb00ffff00ffff007ffe007ffe007ffe003ffc003ffc003ffc007ffc007ffc000ff00000000000000000000',
+    K: '000000000000001800001800001800001800003c00073ce01ffff83ffff83ffffc3ffffc3ffff81ffff80ffff007ffc007ffc007ffc007ffc003ffc001ff00000000000000000000',
+  };
+
+  let cachedTemplates = null;
+
+  function median(arr) {
+    if (!arr.length) return 0;
+    const sorted = arr.slice().sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+
+  function buildTemplates() {
+    if (cachedTemplates) return cachedTemplates;
+    const size = 24;
+    const out = {};
+    for (const type of PIECE_TYPES) {
+      const hex = TEMPLATE_HEX[type];
+      const vec = new Float32Array(size * size);
+      let sum = 0;
+      for (let i = 0; i < size * size; i++) {
+        const byteVal = parseInt(hex.substr(Math.floor(i / 8) * 2, 2), 16);
+        const bit = (byteVal >> (7 - (i % 8))) & 1;
+        vec[i] = bit;
+        sum += bit;
+      }
+      const mean = sum / vec.length;
+      let norm = 0;
+      for (let i = 0; i < vec.length; i++) {
+        vec[i] -= mean;
+        norm += vec[i] * vec[i];
+      }
+      out[type] = { vec, norm: Math.sqrt(norm) || 1 };
+    }
+    cachedTemplates = out;
+    return out;
+  }
+
+  function scoreGrids1D(jump, len) {
+    const sm = new Float32Array(len);
+    for (let i = 1; i < len - 1; i++) {
+      sm[i] = jump[i - 1] + jump[i] + jump[i + 1];
+    }
+    const minSq = Math.max(8, Math.floor(len * 0.055));
+    const maxSq = Math.floor(len / 8);
+    const bestBySq = [];
+
+    for (let sq = minSq; sq <= maxSq; sq += 0.5) {
+      const bw = sq * 8;
+      const rowScores = [];
+      for (let x0 = 0; x0 <= len - bw; x0 += 1) {
+        let score = 0;
+        for (let k = 1; k <= 7; k++) {
+          score += sm[Math.round(x0 + k * sq)];
+        }
+        score += 0.5 * (sm[Math.round(x0)] + sm[Math.min(len - 1, Math.round(x0 + bw))]);
+        rowScores.push({ start: x0, sq, score });
+      }
+      rowScores.sort((a, b) => b.score - a.score);
+      const picked = [];
+      for (const item of rowScores) {
+        if (picked.every((p) => Math.abs(p.start - item.start) >= Math.max(4, sq * 0.25))) {
+          picked.push(item);
+          if (picked.length >= 5) break;
+        }
+      }
+      for (const item of picked) bestBySq.push(item);
+    }
+    return bestBySq;
+  }
+
+  function findBoardBounds(rgba, gray, w, h) {
+    // 1) Check for framed printed book borders first
+    const rowDark = new Float32Array(h);
+    const colDark = new Float32Array(w);
+    for (let y = 0; y < h; y++) {
+      let cnt = 0;
+      const off = y * w;
+      for (let x = 0; x < w; x++) if (gray[off + x] < 130) cnt++;
+      rowDark[y] = cnt / w;
+    }
+    for (let x = 0; x < w; x++) {
+      let cnt = 0;
+      for (let y = 0; y < h; y++) if (gray[y * w + x] < 130) cnt++;
+      colDark[x] = cnt / h;
+    }
+
+    const candRows = [];
+    const candCols = [];
+    for (let y = 0; y < h; y++) if (rowDark[y] > 0.5 && rowDark[y] < 0.96) candRows.push(y);
+    for (let x = 0; x < w; x++) if (colDark[x] > 0.5 && colDark[x] < 0.96) candCols.push(x);
+
+    if (candRows.length >= 2 && candCols.length >= 2) {
+      const y0 = candRows[0];
+      const y1 = candRows[candRows.length - 1];
+      const x0 = candCols[0];
+      const x1 = candCols[candCols.length - 1];
+      const bw = x1 - x0;
+      const bh = y1 - y0;
+      const minDim = Math.min(w, h);
+      if (bw > minDim * 0.42 && bh > minDim * 0.42 && bw / bh >= 0.88 && bw / bh <= 1.14) {
+        return { x0: x0 + 1, y0: y0 + 1, x1: x1 - 1, y1: y1 - 1, hasBorder: true };
+      }
+    }
+
+    // 2) Checkerboard edge periodicity for borderless digital boards (Lichess, Chess.com, Reddit)
+    const vJump = new Float32Array(w);
+    const hJump = new Float32Array(h);
+    for (let x = 2; x < w - 2; x++) {
+      let s = 0;
+      let cnt = 0;
+      for (let y = 0; y < h; y += 2) {
+        const o1 = (y * w + x - 1) * 4;
+        const o2 = (y * w + x + 1) * 4;
+        s +=
+          Math.abs(rgba[o1] - rgba[o2]) +
+          Math.abs(rgba[o1 + 1] - rgba[o2 + 1]) +
+          Math.abs(rgba[o1 + 2] - rgba[o2 + 2]);
+        cnt++;
+      }
+      vJump[x] = cnt ? s / cnt : 0;
+    }
+    for (let y = 2; y < h - 2; y++) {
+      let s = 0;
+      let cnt = 0;
+      for (let x = 0; x < w; x += 2) {
+        const o1 = ((y - 1) * w + x) * 4;
+        const o2 = ((y + 1) * w + x) * 4;
+        s +=
+          Math.abs(rgba[o1] - rgba[o2]) +
+          Math.abs(rgba[o1 + 1] - rgba[o2 + 1]) +
+          Math.abs(rgba[o1 + 2] - rgba[o2 + 2]);
+        cnt++;
+      }
+      hJump[y] = cnt ? s / cnt : 0;
+    }
+
+    const xGrids = scoreGrids1D(vJump, w);
+    const yGrids = scoreGrids1D(hJump, h);
+    const candidates = [];
+
+    for (const xg of xGrids) {
+      for (const yg of yGrids) {
+        if (Math.abs(xg.sq - yg.sq) > Math.max(1.5, xg.sq * 0.06)) continue;
+        candidates.push({ xg, yg, edgeScore: xg.score + yg.score });
+      }
+    }
+    candidates.sort((a, b) => b.edgeScore - a.edgeScore);
+
+    // Validate top candidates using 2D checkerboard corner parity alternation
+    let bestPair = null;
+    let bestTotalScore = -Infinity;
+    const topK = candidates.slice(0, 80);
+
+    for (const cand of topK) {
+      const { xg, yg } = cand;
+      const lightLums = [];
+      const darkLums = [];
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          const sx = Math.min(w - 2, Math.max(1, Math.round(xg.start + (c + 0.12) * xg.sq)));
+          const sy = Math.min(h - 2, Math.max(1, Math.round(yg.start + (r + 0.12) * yg.sq)));
+          const sx2 = Math.min(w - 2, Math.max(1, Math.round(xg.start + (c + 0.88) * xg.sq)));
+          const sy2 = Math.min(h - 2, Math.max(1, Math.round(yg.start + (r + 0.88) * yg.sq)));
+          const lum =
+            0.25 *
+            (gray[sy * w + sx] + gray[sy * w + sx2] + gray[sy2 * w + sx] + gray[sy2 * w + sx2]);
+          if ((r + c) % 2 === 0) lightLums.push(lum);
+          else darkLums.push(lum);
+        }
+      }
+      const lMed = median(lightLums);
+      const dMed = median(darkLums);
+      const parityContrast = Math.abs(lMed - dMed);
+      // Penalize inconsistent squares within the same parity (e.g., eval bar or text headers)
+      let parityInconsistency = 0;
+      for (const v of lightLums) parityInconsistency += Math.min(40, Math.abs(v - lMed));
+      for (const v of darkLums) parityInconsistency += Math.min(40, Math.abs(v - dMed));
+      parityInconsistency /= 64;
+
+      const total = cand.edgeScore + parityContrast * 35 - parityInconsistency * 45;
+      if (total > bestTotalScore) {
+        bestTotalScore = total;
+        bestPair = cand;
+      }
+    }
+
+    if (bestPair && bestPair.edgeScore > 500) {
+      const { xg, yg } = bestPair;
+      return {
+        x0: xg.start,
+        y0: yg.start,
+        x1: xg.start + xg.sq * 8,
+        y1: yg.start + yg.sq * 8,
+        hasBorder: false,
+      };
+    }
+
+    return { x0: 0, y0: 0, x1: w, y1: h, hasBorder: false };
+  }
+
+  function sampleSquareStats(rgba, gray, imgW, sx0, sy0, sx1, sy1) {
+    const pw = Math.max(4, sx1 - sx0);
+    const ph = Math.max(4, sy1 - sy0);
+    const n = pw * ph;
+
+    let sum = 0;
+    let sumSq = 0;
+    let darkPx = 0;
+    let digitalDark = 0;
+    let digitalOutline = 0;
+    let digitalWhite = 0;
+
+    for (let y = sy0; y < sy1; y++) {
+      const off = y * imgW;
+      for (let x = sx0; x < sx1; x++) {
+        const g = gray[off + x];
+        const o = (off + x) * 4;
+        const r = rgba[o];
+        const gr = rgba[o + 1];
+        const b = rgba[o + 2];
+        sum += g;
+        sumSq += g * g;
+        if (g < 115) darkPx++;
+        if (g < 95) digitalDark++;
+        if (g < 118) digitalOutline++;
+        if (r > 212 && gr > 212 && b > 212) digitalWhite++;
+      }
+    }
+    const mean = sum / n;
+    const std = Math.sqrt(Math.max(0, sumSq / n - mean * mean));
+
+    let d2Count = 0;
+    let d2Total = 0;
+    for (let y = sy0; y < sy1 - 1; y++) {
+      const o0 = y * imgW;
+      const o1 = (y + 1) * imgW;
+      for (let x = sx0; x < sx1 - 1; x++) {
+        d2Total++;
+        if (
+          gray[o0 + x] < 105 &&
+          gray[o0 + x + 1] < 105 &&
+          gray[o1 + x] < 105 &&
+          gray[o1 + x + 1] < 105
+        ) {
+          d2Count++;
+        }
+      }
+    }
+
+    // Sample corner background color (robust against highlights on that square)
+    const corners = [
+      [sx0, sy0],
+      [sx1 - 1, sy0],
+      [sx0, sy1 - 1],
+      [sx1 - 1, sy1 - 1],
+    ];
+    let bgR = 0, bgG = 0, bgB = 0;
+    for (const [cx, cy] of corners) {
+      const o = (cy * imgW + cx) * 4;
+      bgR += rgba[o];
+      bgG += rgba[o + 1];
+      bgB += rgba[o + 2];
+    }
+    bgR /= 4;
+    bgG /= 4;
+    bgB /= 4;
+
+    return {
+      mean,
+      std,
+      darkPx: darkPx / n,
+      digitalDark: digitalDark / n,
+      digitalOutline: digitalOutline / n,
+      digitalWhite: digitalWhite / n,
+      d2: d2Total > 0 ? d2Count / d2Total : 0,
+      bgR,
+      bgG,
+      bgB,
+      bgLum: 0.299 * bgR + 0.587 * bgG + 0.114 * bgB,
+    };
+  }
+
+  function filterComponents(buf, pw, ph, keepSecondary) {
+    const visited = new Uint8Array(pw * ph);
+    const comps = [];
+    const queue = new Int32Array(pw * ph);
+    for (let i = 0; i < pw * ph; i++) {
+      if (!buf[i] || visited[i]) continue;
+      let head = 0, tail = 0;
+      queue[tail++] = i;
+      visited[i] = 1;
+      const pixels = [];
+      let sumX = 0;
+      while (head < tail) {
+        const cur = queue[head++];
+        pixels.push(cur);
+        const cy = Math.floor(cur / pw);
+        const cx = cur - cy * pw;
+        sumX += cx;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const ny = cy + dy, nx = cx + dx;
+            if (ny >= 0 && ny < ph && nx >= 0 && nx < pw) {
+              const ni = ny * pw + nx;
+              if (buf[ni] && !visited[ni]) {
+                visited[ni] = 1;
+                queue[tail++] = ni;
+              }
+            }
+          }
+        }
+      }
+      comps.push({ pixels, cx: sumX / pixels.length });
+    }
+    if (comps.length <= 1) return;
+    comps.sort((a, b) => b.pixels.length - a.pixels.length);
+    const main = comps[0];
+    buf.fill(0);
+    for (const p of main.pixels) buf[p] = 1;
+    if (!keepSecondary) return;
+    for (let k = 1; k < comps.length; k++) {
+      const comp = comps[k];
+      if (
+        comp.pixels.length >= Math.max(3, main.pixels.length * 0.06) &&
+        Math.abs(comp.cx - pw / 2) < pw * 0.38
+      ) {
+        for (const p of comp.pixels) buf[p] = 1;
+      }
+    }
+  }
+
+  function extractNormalizedMask(rgba, gray, imgW, st, isWhitePiece, isHatched) {
+    const { sx0, sy0, sx1, sy1, bgR, bgG, bgB, bgLum } = st;
+    const pw = Math.max(4, sx1 - sx0);
+    const ph = Math.max(4, sy1 - sy0);
+    const size = 24;
+    const fg = new Uint8Array(pw * ph);
+
+    if (isHatched) {
+      if (!isWhitePiece) {
+        // Black piece on book diagram: keep dark pixels with >=2 dark 4-neighbors (kills 1px hatch!)
+        for (let py = 0; py < ph; py++) {
+          const y = sy0 + py;
+          for (let px = 0; px < pw; px++) {
+            const x = sx0 + px;
+            const v = gray[y * imgW + x];
+            if (v >= 120) continue;
+            const dn =
+              (px > 0 && gray[y * imgW + x - 1] < 120 ? 1 : 0) +
+              (px + 1 < pw && gray[y * imgW + x + 1] < 120 ? 1 : 0) +
+              (py > 0 && gray[(y - 1) * imgW + x] < 120 ? 1 : 0) +
+              (py + 1 < ph && gray[(y + 1) * imgW + x] < 120 ? 1 : 0);
+            if (dn >= 2) fg[py * pw + px] = 1;
+          }
+        }
+        // Fill small <=3px horizontal white detail stripes inside black Q/K/R
+        for (let py = 0; py < ph; py++) {
+          let last = -1;
+          for (let px = 0; px < pw; px++) {
+            if (fg[py * pw + px]) {
+              if (last !== -1 && px - last > 1 && px - last <= 4) {
+                for (let k = last + 1; k < px; k++) fg[py * pw + k] = 1;
+              }
+              last = px;
+            }
+          }
+        }
+      } else {
+        // White piece on book diagram: detect bright interior (never exterior hatch!), dilate 1px for outline
+        const isDarkSq = (st.r + st.c) % 2 === 1;
+        if (isDarkSq) {
+          const core = new Uint8Array(pw * ph);
+          for (let py = 1; py < ph - 1; py++) {
+            const y = sy0 + py;
+            for (let px = 1; px < pw - 1; px++) {
+              const x = sx0 + px;
+              const v = gray[y * imgW + x];
+              if (v <= 185) continue;
+              let bn = 0;
+              for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                  if ((dy || dx) && gray[(y + dy) * imgW + x + dx] > 170) bn++;
+                }
+              }
+              if (bn >= 3) core[py * pw + px] = 1;
+            }
+          }
+          // Keep central white components before dilating so edge hatch gaps never join
+          filterComponents(core, pw, ph, true);
+          // 4-neighbor dilation includes 1px black outline without inflating corners into hatch lines
+          for (let py = 0; py < ph; py++) {
+            for (let px = 0; px < pw; px++) {
+              if (
+                core[py * pw + px] ||
+                (py > 0 && core[(py - 1) * pw + px]) ||
+                (py + 1 < ph && core[(py + 1) * pw + px]) ||
+                (px > 0 && core[py * pw + px - 1]) ||
+                (px + 1 < pw && core[py * pw + px + 1])
+              ) {
+                fg[py * pw + px] = 1;
+              }
+            }
+          }
+        } else {
+          // White piece on plain light square: dark outline + horizontal span fill
+          for (let py = 0; py < ph; py++) {
+            let left = -1, right = -1;
+            for (let px = 0; px < pw; px++) {
+              if (gray[(sy0 + py) * imgW + sx0 + px] < 145) {
+                if (left === -1) left = px;
+                right = px;
+              }
+            }
+            if (left !== -1 && right - left >= 1 && right - left <= pw * 0.88) {
+              for (let px = left; px <= right; px++) fg[py * pw + px] = 1;
+            }
+          }
+        }
+      }
+    } else {
+      // Digital board (Lichess, Chess.com, etc.): separate piece from local corner background & ignore translucent arrows
+      for (let py = 0; py < ph; py++) {
+        const y = sy0 + py;
+        for (let px = 0; px < pw; px++) {
+          const x = sx0 + px;
+          const o = (y * imgW + x) * 4;
+          const r = rgba[o], gr = rgba[o + 1], b = rgba[o + 2];
+          const lum = gray[y * imgW + x];
+          if (!isWhitePiece) {
+            if (lum < 115 && lum < bgLum - 20) fg[py * pw + px] = 1;
+          } else {
+            const isBrightPiece = r > 212 && gr > 212 && b > 212;
+            const isOutline = lum < 125 && Math.abs(r - bgR) + Math.abs(gr - bgG) + Math.abs(b - bgB) > 75;
+            if (isBrightPiece || isOutline) fg[py * pw + px] = 1;
+          }
+        }
+      }
+      if (isWhitePiece) {
+        for (let py = 0; py < ph; py++) {
+          let left = -1, right = -1;
+          for (let px = 0; px < pw; px++) {
+            if (fg[py * pw + px]) {
+              if (left === -1) left = px;
+              right = px;
+            }
+          }
+          if (left !== -1 && right - left >= 2 && right - left <= pw * 0.9) {
+            for (let px = left; px <= right; px++) fg[py * pw + px] = 1;
+          }
+        }
+      }
+    }
+
+    // Remove isolated small speckles via 8-connected component filtering
+    filterComponents(fg, pw, ph, true);
+
+    // Bounding box of cleaned foreground
+    let minX = pw, maxX = -1, minY = ph, maxY = -1;
+    for (let py = 0; py < ph; py++) {
+      for (let px = 0; px < pw; px++) {
+        if (fg[py * pw + px]) {
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
+      }
+    }
+    if (maxX <= minX || maxY <= minY) {
+      minX = 0; maxX = pw - 1; minY = 0; maxY = ph - 1;
+    }
+
+    const mask = new Float32Array(size * size);
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    const scale = 20 / Math.max(bw, bh);
+    const drawW = bw * scale;
+    const drawH = bh * scale;
+    const offX = (size - drawW) / 2;
+    const offY = (size - drawH) / 2;
+
+    for (let ty = 0; ty < size; ty++) {
+      const sy = (ty - offY) / scale + minY;
+      if (sy < minY || sy >= minY + bh) continue;
+      const iy = Math.min(ph - 1, Math.max(0, Math.floor(sy)));
+      for (let tx = 0; tx < size; tx++) {
+        const sx = (tx - offX) / scale + minX;
+        if (sx < minX || sx >= minX + bw) continue;
+        const ix = Math.min(pw - 1, Math.max(0, Math.floor(sx)));
+        mask[ty * size + tx] = fg[iy * pw + ix];
+      }
+    }
+    return { mask, aspect: bw / bh, relH: bh / ph, relW: bw / pw };
+  }
+
+  function classifyPieceType(rgba, gray, imgW, st, isWhitePiece, isHatched) {
+    const templates = buildTemplates();
+    const { mask, relH, relW } = extractNormalizedMask(
+      rgba,
+      gray,
+      imgW,
+      st,
+      isWhitePiece,
+      isHatched
+    );
+
+    const size = 24;
+    let sum = 0;
+    for (let i = 0; i < mask.length; i++) sum += mask[i];
+    const mean = sum / mask.length;
+    let norm = 0;
+    const centered = new Float32Array(mask.length);
+    for (let i = 0; i < mask.length; i++) {
+      centered[i] = mask[i] - mean;
+      norm += centered[i] * centered[i];
+    }
+    norm = Math.sqrt(norm) || 1;
+
+    // Horizontal asymmetry distinguishes Knights from symmetric pieces
+    let asymDiff = 0;
+    let totalFg = 0;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size / 2; x++) {
+        const l = mask[y * size + x];
+        const r = mask[y * size + (size - 1 - x)];
+        asymDiff += Math.abs(l - r);
+        totalFg += l + r;
+      }
+    }
+    const asymmetry = totalFg > 0 ? asymDiff / totalFg : 0;
+
+    let topMass = 0;
+    let midMass = 0;
+    for (let y = 2; y < 8; y++) {
+      for (let x = 2; x < size - 2; x++) topMass += mask[y * size + x];
+    }
+    for (let y = 10; y < 16; y++) {
+      for (let x = 2; x < size - 2; x++) midMass += mask[y * size + x];
+    }
+
+    const scores = {};
+    for (const type of PIECE_TYPES) {
+      let score = 0;
+      if (templates && templates[type]) {
+        const tmpl = templates[type];
+        let dot = 0;
+        for (let i = 0; i < centered.length; i++) dot += centered[i] * tmpl.vec[i];
+        score = dot / (norm * tmpl.norm);
+      }
+
+      const asymThresh = isHatched ? 0.26 : 0.21;
+      if (type === 'N') {
+        score += asymmetry >= asymThresh ? 0.14 : -0.14;
+      } else if (type === 'P') {
+        if (relH <= 0.88 && relW <= 0.75 && midMass <= 54) score += 0.08;
+        if (!isHatched && (relH >= 0.94 || relW >= 0.8)) score -= 0.1;
+      } else if (type === 'R') {
+        if (topMass >= midMass && asymmetry < 0.22) score += 0.12;
+        if (topMass < midMass * 0.78) score -= 0.12;
+      } else if (type === 'B') {
+        if (!isHatched && relH >= 0.9 && topMass <= 38 && midMass >= 44 && midMass <= 64 && asymmetry < 0.22) {
+          score += 0.07;
+        }
+      } else if (type === 'Q') {
+        if (!isHatched && relH >= 0.93 && relW >= 0.86 && midMass >= 60) score += 0.14;
+      } else if (type === 'K') {
+        if (!isHatched && relH >= 0.93 && relW >= 0.78 && relW <= 0.85 && midMass >= 66 && topMass <= 42 && asymmetry < 0.22) {
+          score += 0.12;
+        }
+      }
+
+      scores[type] = score;
+    }
+
+    const ranked = PIECE_TYPES.slice().sort((a, b) => scores[b] - scores[a]);
+    return { best: ranked[0], ranked, scores };
+  }
+
+  function gridToFenPlacement(grid) {
+    return grid
+      .map((row) => {
+        let out = '';
+        let empty = 0;
+        for (const cell of row) {
+          if (!cell) empty++;
+          else {
+            if (empty) {
+              out += String(empty);
+              empty = 0;
+            }
+            out += cell;
+          }
+        }
+        if (empty) out += String(empty);
+        return out;
+      })
+      .join('/');
+  }
+
+  function inferCastling(grid) {
+    let c = '';
+    if (grid[7][4] === 'K' && grid[7][7] === 'R') c += 'K';
+    if (grid[7][4] === 'K' && grid[7][0] === 'R') c += 'Q';
+    if (grid[0][4] === 'k' && grid[0][7] === 'r') c += 'k';
+    if (grid[0][4] === 'k' && grid[0][0] === 'r') c += 'q';
+    return c || '-';
+  }
+
+  function recognizeFromImageData(imageData) {
+    const { width: w, height: h, data: rgba } = imageData;
+    const gray = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      gray[i] = Math.round(0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2]);
+    }
+
+    const bounds = findBoardBounds(rgba, gray, w, h);
+    const sqW = (bounds.x1 - bounds.x0) / 8;
+    const sqH = (bounds.y1 - bounds.y0) / 8;
+
+    const stats = Array.from({ length: 8 }, () => Array(8).fill(null));
+    const darkStds = [];
+
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const padX = Math.max(1, Math.round(sqW * 0.12));
+        const padY = Math.max(1, Math.round(sqH * 0.12));
+        const sx0 = Math.max(0, Math.round(bounds.x0 + c * sqW) + padX);
+        const sy0 = Math.max(0, Math.round(bounds.y0 + r * sqH) + padY);
+        const sx1 = Math.min(w, Math.round(bounds.x0 + (c + 1) * sqW) - padX);
+        const sy1 = Math.min(h, Math.round(bounds.y0 + (r + 1) * sqH) - padY);
+        const st = sampleSquareStats(rgba, gray, w, sx0, sy0, sx1, sy1);
+        st.r = r;
+        st.c = c;
+        st.sx0 = sx0;
+        st.sy0 = sy0;
+        st.sx1 = sx1;
+        st.sy1 = sy1;
+        stats[r][c] = st;
+        if ((r + c) % 2 === 1) darkStds.push(st.std);
+      }
+    }
+
+    const darkStdBase = median(darkStds);
+    const isHatched = bounds.hasBorder && darkStdBase > 32;
+
+    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    const candidates = Array.from({ length: 8 }, () => Array(8).fill(null));
+
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const st = stats[r][c];
+        const isDark = (r + c) % 2 === 1;
+        let color = null;
+
+        if (isHatched) {
+          if (isDark) {
+            if (st.d2 > 0.12) color = 'b';
+            else if (st.std > darkStdBase + 4.5) color = 'w';
+          } else {
+            if (st.d2 > 0.12) color = 'b';
+            else if (st.darkPx > 0.06) color = 'w';
+          }
+        } else {
+          // Digital boards: immune to highlights & translucent engine arrows
+          if (st.digitalWhite > 0.08 && st.digitalOutline > 0.015) {
+            color = 'w';
+          } else if (st.digitalDark > 0.18 && st.digitalWhite < 0.05) {
+            color = 'b';
+          }
+        }
+
+        if (!color) continue;
+
+        const cls = classifyPieceType(rgba, gray, w, st, color === 'w', isHatched);
+        let type = cls.best;
+        if ((r === 0 || r === 7) && type === 'P') {
+          type = cls.ranked.find((t) => t !== 'P') || 'R';
+        }
+        grid[r][c] = color === 'w' ? type : type.toLowerCase();
+        candidates[r][c] = { color, cls };
+      }
+    }
+
+    // Ensure each side has exactly one King (promote best if 0, demote extras if >1)
+    for (const color of ['w', 'b']) {
+      const kChar = color === 'w' ? 'K' : 'k';
+      const kingSquares = [];
+      let bestK = null;
+      let bestKScore = -Infinity;
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          if (grid[r][c] === kChar) kingSquares.push([r, c]);
+          const cand = candidates[r][c];
+          if (cand && cand.color === color && cand.cls.scores.K > bestKScore) {
+            bestKScore = cand.cls.scores.K;
+            bestK = [r, c];
+          }
+        }
+      }
+      if (kingSquares.length === 0 && bestK) {
+        grid[bestK[0]][bestK[1]] = kChar;
+      } else if (kingSquares.length > 1) {
+        kingSquares.sort(
+          (a, b) => candidates[b[0]][b[1]].cls.scores.K - candidates[a[0]][a[1]].cls.scores.K
+        );
+        for (let i = 1; i < kingSquares.length; i++) {
+          const [kr, kc] = kingSquares[i];
+          const alt = candidates[kr][kc].cls.ranked.find((t) => t !== 'K') || 'Q';
+          grid[kr][kc] = color === 'w' ? alt : alt.toLowerCase();
+        }
+      }
+    }
+
+    const placement = gridToFenPlacement(grid);
+    const castling = inferCastling(grid);
+    return {
+      fen: placement + ' w ' + castling + ' - 0 1',
+      mode: isHatched ? 'Printed / Hatched Diagram OCR' : 'Digital Board OCR',
+      bounds,
+    };
+  }
+
+  async function recognizeDataUrlLocal(dataUrl) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        resolve(recognizeFromImageData(imageData));
+      };
+      img.onerror = () => reject(new Error('Failed to decode cropped diagram image.'));
+      img.src = dataUrl;
+    });
+  }
+
+  async function recognizeDataUrlWithGemini(dataUrl, apiKey) {
+    const base64 = dataUrl.split(',')[1] || '';
+    const mimeMatch = dataUrl.match(/^data:([^;]+);/);
+    const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
+
+    const url =
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' +
+      encodeURIComponent(apiKey.trim());
+
+    const body = {
+      contents: [
+        {
+          parts: [
+            {
+              text:
+                'Transcribe the chessboard diagram in this image into an exact 8-rank FEN string. ' +
+                'Look carefully at every square from rank 8 (top) to rank 1 (bottom), white pieces uppercase PNBRQK, black pieces lowercase pnbrqk. ' +
+                'If there is an upward arrow or white indicator, side to move is "w"; if downward arrow or black dot/indicator, "b" (default "w"). ' +
+                'Reply ONLY with JSON: {"fen":"<piece_placement> <w|b> <castling> - 0 1"}',
+            },
+            {
+              inline_data: {
+                mime_type: mimeType,
+                data: base64,
+              },
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: 'application/json',
+      },
+    };
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error('Gemini API error (' + res.status + '): ' + errText.slice(0, 140));
+    }
+    const json = await res.json();
+    const text =
+      (json.candidates &&
+        json.candidates[0] &&
+        json.candidates[0].content &&
+        json.candidates[0].content.parts &&
+        json.candidates[0].content.parts[0] &&
+        json.candidates[0].content.parts[0].text) ||
+      '';
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed.fen !== 'string') {
+      throw new Error('Vision model did not return a valid FEN.');
+    }
+    return {
+      fen: parsed.fen.trim(),
+      mode: 'Gemini Vision Diagram Scanner',
+    };
+  }
+
+  root.GambitBoardOCR = {
+    recognizeFromImageData,
+    recognizeDataUrlLocal,
+    recognizeDataUrlWithGemini,
+    findBoardBounds,
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = root.GambitBoardOCR;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</file>
+
+<file path="extension/chess-engine.js">
+// GambitLens — Self-contained Legal Chess Engine (FEN, SAN, Castling, En Passant, Promotion)
+// Exposed on window.GambitChess (and module.exports for Node tests).
+
+((root) => {
+  const FILES = 'abcdefgh';
+  const RANKS = '87654321';
+
+  const KNIGHT_DELTAS = [
+    [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+    [1, -2], [1, 2], [2, -1], [2, 1],
+  ];
+  const BISHOP_DIRS = [[-1, -1], [-1, 1], [1, -1], [1, 1]];
+  const ROOK_DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+  const KING_DELTAS = [
+    [-1, -1], [-1, 0], [-1, 1],
+    [0, -1], [0, 1],
+    [1, -1], [1, 0], [1, 1],
+  ];
+
+  function sqToRC(sq) {
+    if (!sq || sq.length !== 2) return null;
+    const c = FILES.indexOf(sq[0]);
+    const r = RANKS.indexOf(sq[1]);
+    if (c < 0 || r < 0) return null;
+    return [r, c];
+  }
+
+  function rcToSq(r, c) {
+    return FILES[c] + RANKS[r];
+  }
+
+  function inBounds(r, c) {
+    return r >= 0 && r < 8 && c >= 0 && c < 8;
+  }
+
+  function pieceColor(ch) {
+    if (!ch) return null;
+    return ch === ch.toUpperCase() ? 'w' : 'b';
+  }
+
+  function cloneGrid(grid) {
+    return grid.map((row) => row.slice());
+  }
+
+  class ChessEngine {
+    constructor(fen) {
+      this.load(fen || 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
+    }
+
+    load(fen) {
+      const parts = String(fen || '').trim().split(/\s+/);
+      const placement = parts[0] || '';
+      const rows = placement.split('/');
+      if (rows.length !== 8) {
+        throw new Error('Invalid FEN: expected 8 ranks');
+      }
+
+      const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+      for (let r = 0; r < 8; r++) {
+        let c = 0;
+        for (const ch of rows[r]) {
+          if (/\d/.test(ch)) {
+            c += Number(ch);
+          } else if (/^[pnbrqkPNBRQK]$/.test(ch)) {
+            if (c >= 8) throw new Error('Invalid FEN rank width');
+            grid[r][c] = ch;
+            c++;
+          } else {
+            throw new Error('Invalid FEN character: ' + ch);
+          }
+        }
+        if (c !== 8) throw new Error('Invalid FEN rank length');
+      }
+
+      this.grid = grid;
+      this.turn = parts[1] === 'b' ? 'b' : 'w';
+
+      const castlingStr = parts[2] || '-';
+      this.castling = {
+        K: castlingStr.includes('K'),
+        Q: castlingStr.includes('Q'),
+        k: castlingStr.includes('k'),
+        q: castlingStr.includes('q'),
+      };
+
+      const ep = parts[3] && /^[a-h][36]$/.test(parts[3]) ? parts[3] : null;
+      this.epSquare = ep;
+      this.halfmove = Number.isFinite(Number(parts[4])) ? Math.max(0, Number(parts[4])) : 0;
+      this.fullmove = Number.isFinite(Number(parts[5])) ? Math.max(1, Number(parts[5])) : 1;
+    }
+
+    fen() {
+      const rows = [];
+      for (let r = 0; r < 8; r++) {
+        let str = '';
+        let empty = 0;
+        for (let c = 0; c < 8; c++) {
+          const p = this.grid[r][c];
+          if (!p) {
+            empty++;
+          } else {
+            if (empty) {
+              str += String(empty);
+              empty = 0;
+            }
+            str += p;
+          }
+        }
+        if (empty) str += String(empty);
+        rows.push(str);
+      }
+
+      let castlingStr = '';
+      if (this.castling.K && this.grid[7][4] === 'K' && this.grid[7][7] === 'R') castlingStr += 'K';
+      if (this.castling.Q && this.grid[7][4] === 'K' && this.grid[7][0] === 'R') castlingStr += 'Q';
+      if (this.castling.k && this.grid[0][4] === 'k' && this.grid[0][7] === 'r') castlingStr += 'k';
+      if (this.castling.q && this.grid[0][4] === 'k' && this.grid[0][0] === 'r') castlingStr += 'q';
+      if (!castlingStr) castlingStr = '-';
+
+      return [
+        rows.join('/'),
+        this.turn,
+        castlingStr,
+        this.epSquare || '-',
+        String(this.halfmove),
+        String(this.fullmove),
+      ].join(' ');
+    }
+
+    get(sq) {
+      const rc = sqToRC(sq);
+      if (!rc) return null;
+      const p = this.grid[rc[0]][rc[1]];
+      if (!p) return null;
+      return { color: pieceColor(p), type: p.toLowerCase(), code: p };
+    }
+
+    findKing(color, grid = this.grid) {
+      const target = color === 'w' ? 'K' : 'k';
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          if (grid[r][c] === target) return [r, c];
+        }
+      }
+      return null;
+    }
+
+    isSquareAttacked(tr, tc, byColor, grid = this.grid) {
+      // Pawns
+      const pawnDir = byColor === 'w' ? 1 : -1; // attacker sits at tr + pawnDir
+      const pawnChar = byColor === 'w' ? 'P' : 'p';
+      for (const dc of [-1, 1]) {
+        const pr = tr + pawnDir;
+        const pc = tc + dc;
+        if (inBounds(pr, pc) && grid[pr][pc] === pawnChar) return true;
+      }
+
+      // Knights
+      const knightChar = byColor === 'w' ? 'N' : 'n';
+      for (const [dr, dc] of KNIGHT_DELTAS) {
+        const nr = tr + dr;
+        const nc = tc + dc;
+        if (inBounds(nr, nc) && grid[nr][nc] === knightChar) return true;
+      }
+
+      // King
+      const kingChar = byColor === 'w' ? 'K' : 'k';
+      for (const [dr, dc] of KING_DELTAS) {
+        const kr = tr + dr;
+        const kc = tc + dc;
+        if (inBounds(kr, kc) && grid[kr][kc] === kingChar) return true;
+      }
+
+      // Diagonals (Bishop / Queen)
+      const bChar = byColor === 'w' ? 'B' : 'b';
+      const qChar = byColor === 'w' ? 'Q' : 'q';
+      for (const [dr, dc] of BISHOP_DIRS) {
+        let r = tr + dr;
+        let c = tc + dc;
+        while (inBounds(r, c)) {
+          const p = grid[r][c];
+          if (p) {
+            if (p === bChar || p === qChar) return true;
+            break;
+          }
+          r += dr;
+          c += dc;
+        }
+      }
+
+      // Orthogonals (Rook / Queen)
+      const rChar = byColor === 'w' ? 'R' : 'r';
+      for (const [dr, dc] of ROOK_DIRS) {
+        let r = tr + dr;
+        let c = tc + dc;
+        while (inBounds(r, c)) {
+          const p = grid[r][c];
+          if (p) {
+            if (p === rChar || p === qChar) return true;
+            break;
+          }
+          r += dr;
+          c += dc;
+        }
+      }
+
+      return false;
+    }
+
+    inCheck(color = this.turn, grid = this.grid) {
+      const king = this.findKing(color, grid);
+      if (!king) return false;
+      const opp = color === 'w' ? 'b' : 'w';
+      return this.isSquareAttacked(king[0], king[1], opp, grid);
+    }
+
+    _pseudoMovesFrom(r, c) {
+      const p = this.grid[r][c];
+      if (!p) return [];
+      const color = pieceColor(p);
+      if (color !== this.turn) return [];
+      const type = p.toLowerCase();
+      const opp = color === 'w' ? 'b' : 'w';
+      const moves = [];
+
+      if (type === 'p') {
+        const dir = color === 'w' ? -1 : 1;
+        const startRank = color === 'w' ? 6 : 1;
+        const promoRank = color === 'w' ? 0 : 7;
+
+        const r1 = r + dir;
+        if (inBounds(r1, c) && !this.grid[r1][c]) {
+          if (r1 === promoRank) {
+            for (const pr of ['q', 'r', 'b', 'n']) {
+              moves.push({ fr: r, fc: c, tr: r1, tc: c, promotion: pr });
+            }
+          } else {
+            moves.push({ fr: r, fc: c, tr: r1, tc: c });
+            const r2 = r + dir * 2;
+            if (r === startRank && !this.grid[r2][c]) {
+              moves.push({ fr: r, fc: c, tr: r2, tc: c, doublePush: true });
+            }
+          }
+        }
+
+        for (const dc of [-1, 1]) {
+          const tc = c + dc;
+          if (!inBounds(r1, tc)) continue;
+          const target = this.grid[r1][tc];
+          if (target && pieceColor(target) === opp) {
+            if (r1 === promoRank) {
+              for (const pr of ['q', 'r', 'b', 'n']) {
+                moves.push({ fr: r, fc: c, tr: r1, tc, captured: target, promotion: pr });
+              }
+            } else {
+              moves.push({ fr: r, fc: c, tr: r1, tc, captured: target });
+            }
+          } else if (this.epSquare && rcToSq(r1, tc) === this.epSquare) {
+            moves.push({
+              fr: r,
+              fc: c,
+              tr: r1,
+              tc,
+              captured: this.grid[r][tc],
+              enPassant: true,
+            });
+          }
+        }
+      } else if (type === 'n') {
+        for (const [dr, dc] of KNIGHT_DELTAS) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (!inBounds(nr, nc)) continue;
+          const target = this.grid[nr][nc];
+          if (!target || pieceColor(target) === opp) {
+            moves.push({ fr: r, fc: c, tr: nr, tc: nc, captured: target || null });
+          }
+        }
+      } else if (type === 'b' || type === 'r' || type === 'q') {
+        const dirs =
+          type === 'b'
+            ? BISHOP_DIRS
+            : type === 'r'
+              ? ROOK_DIRS
+              : BISHOP_DIRS.concat(ROOK_DIRS);
+        for (const [dr, dc] of dirs) {
+          let nr = r + dr;
+          let nc = c + dc;
+          while (inBounds(nr, nc)) {
+            const target = this.grid[nr][nc];
+            if (!target) {
+              moves.push({ fr: r, fc: c, tr: nr, tc: nc });
+            } else {
+              if (pieceColor(target) === opp) {
+                moves.push({ fr: r, fc: c, tr: nr, tc: nc, captured: target });
+              }
+              break;
+            }
+            nr += dr;
+            nc += dc;
+          }
+        }
+      } else if (type === 'k') {
+        for (const [dr, dc] of KING_DELTAS) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (!inBounds(nr, nc)) continue;
+          const target = this.grid[nr][nc];
+          if (!target || pieceColor(target) === opp) {
+            moves.push({ fr: r, fc: c, tr: nr, tc: nc, captured: target || null });
+          }
+        }
+
+        // Castling
+        const homeRank = color === 'w' ? 7 : 0;
+        const kingChar = color === 'w' ? 'K' : 'k';
+        const rookChar = color === 'w' ? 'R' : 'r';
+        if (r === homeRank && c === 4 && p === kingChar && !this.inCheck(color)) {
+          const canK = color === 'w' ? this.castling.K : this.castling.k;
+          if (
+            canK &&
+            this.grid[homeRank][7] === rookChar &&
+            !this.grid[homeRank][5] &&
+            !this.grid[homeRank][6] &&
+            !this.isSquareAttacked(homeRank, 5, opp) &&
+            !this.isSquareAttacked(homeRank, 6, opp)
+          ) {
+            moves.push({ fr: r, fc: c, tr: homeRank, tc: 6, castle: 'K' });
+          }
+
+          const canQ = color === 'w' ? this.castling.Q : this.castling.q;
+          if (
+            canQ &&
+            this.grid[homeRank][0] === rookChar &&
+            !this.grid[homeRank][1] &&
+            !this.grid[homeRank][2] &&
+            !this.grid[homeRank][3] &&
+            !this.isSquareAttacked(homeRank, 3, opp) &&
+            !this.isSquareAttacked(homeRank, 2, opp)
+          ) {
+            moves.push({ fr: r, fc: c, tr: homeRank, tc: 2, castle: 'Q' });
+          }
+        }
+      }
+
+      return moves;
+    }
+
+    _applyToGrid(m) {
+      const next = cloneGrid(this.grid);
+      const moving = next[m.fr][m.fc];
+      next[m.fr][m.fc] = null;
+
+      if (m.enPassant) {
+        next[m.fr][m.tc] = null;
+      }
+      if (m.castle === 'K') {
+        next[m.fr][5] = next[m.fr][7];
+        next[m.fr][7] = null;
+      } else if (m.castle === 'Q') {
+        next[m.fr][3] = next[m.fr][0];
+        next[m.fr][0] = null;
+      }
+
+      if (m.promotion) {
+        next[m.tr][m.tc] =
+          this.turn === 'w' ? m.promotion.toUpperCase() : m.promotion.toLowerCase();
+      } else {
+        next[m.tr][m.tc] = moving;
+      }
+      return next;
+    }
+
+    legalMoves(filterSquare) {
+      const out = [];
+      let sr = -1;
+      let sc = -1;
+      if (filterSquare) {
+        const rc = sqToRC(filterSquare);
+        if (!rc) return out;
+        sr = rc[0];
+        sc = rc[1];
+      }
+
+      for (let r = 0; r < 8; r++) {
+        if (sr !== -1 && r !== sr) continue;
+        for (let c = 0; c < 8; c++) {
+          if (sc !== -1 && c !== sc) continue;
+          const p = this.grid[r][c];
+          if (!p || pieceColor(p) !== this.turn) continue;
+          const pseudo = this._pseudoMovesFrom(r, c);
+          for (const m of pseudo) {
+            const nextGrid = this._applyToGrid(m);
+            if (!this.inCheck(this.turn, nextGrid)) {
+              out.push({
+                ...m,
+                piece: p.toLowerCase(),
+                color: this.turn,
+                from: rcToSq(m.fr, m.fc),
+                to: rcToSq(m.tr, m.tc),
+              });
+            }
+          }
+        }
+      }
+      return out;
+    }
+
+    _formatSan(move, allMoves) {
+      if (move.castle === 'K') return 'O-O';
+      if (move.castle === 'Q') return 'O-O-O';
+
+      let san = '';
+      if (move.piece === 'p') {
+        if (move.captured) {
+          san += FILES[move.fc] + 'x';
+        }
+        san += move.to;
+        if (move.promotion) {
+          san += '=' + move.promotion.toUpperCase();
+        }
+      } else {
+        san += move.piece.toUpperCase();
+        const others = allMoves.filter(
+          (other) =>
+            other.piece === move.piece &&
+            other.to === move.to &&
+            other.from !== move.from
+        );
+        if (others.length > 0) {
+          const sameFile = others.some((o) => o.fc === move.fc);
+          const sameRank = others.some((o) => o.fr === move.fr);
+          if (!sameFile) {
+            san += FILES[move.fc];
+          } else if (!sameRank) {
+            san += RANKS[move.fr];
+          } else {
+            san += move.from;
+          }
+        }
+        if (move.captured) san += 'x';
+        san += move.to;
+      }
+
+      // Check / Checkmate suffix
+      const test = new ChessEngine(this.fen());
+      test._commitMove(move);
+      if (test.inCheck()) {
+        san += test.legalMoves().length === 0 ? '#' : '+';
+      }
+      return san;
+    }
+
+    _commitMove(move) {
+      const prevTurn = this.turn;
+      const moving = this.grid[move.fr][move.fc];
+      this.grid = this._applyToGrid(move);
+
+      // Update castling rights
+      if (moving === 'K') {
+        this.castling.K = false;
+        this.castling.Q = false;
+      } else if (moving === 'k') {
+        this.castling.k = false;
+        this.castling.q = false;
+      }
+      if (move.from === 'h1' || move.to === 'h1') this.castling.K = false;
+      if (move.from === 'a1' || move.to === 'a1') this.castling.Q = false;
+      if (move.from === 'h8' || move.to === 'h8') this.castling.k = false;
+      if (move.from === 'a8' || move.to === 'a8') this.castling.q = false;
+
+      // Update en passant square
+      if (move.doublePush) {
+        const epR = (move.fr + move.tr) / 2;
+        this.epSquare = rcToSq(epR, move.fc);
+      } else {
+        this.epSquare = null;
+      }
+
+      // Update clocks
+      if (move.piece === 'p' || move.captured) {
+        this.halfmove = 0;
+      } else {
+        this.halfmove++;
+      }
+      if (prevTurn === 'b') {
+        this.fullmove++;
+      }
+      this.turn = prevTurn === 'w' ? 'b' : 'w';
+    }
+
+    move(fromOrUci, toOpt, promotionOpt) {
+      let from = fromOrUci;
+      let to = toOpt;
+      let promotion = promotionOpt;
+
+      if (typeof fromOrUci === 'string' && !toOpt && fromOrUci.length >= 4) {
+        from = fromOrUci.slice(0, 2);
+        to = fromOrUci.slice(2, 4);
+        promotion = fromOrUci.length > 4 ? fromOrUci[4].toLowerCase() : undefined;
+      }
+
+      const all = this.legalMoves();
+      const match = all.find((m) => {
+        if (m.from !== from || m.to !== to) return false;
+        if (m.promotion) {
+          return m.promotion === (promotion || 'q').toLowerCase();
+        }
+        return true;
+      });
+
+      if (!match) return null;
+      const san = this._formatSan(match, all);
+      this._commitMove(match);
+      return {
+        ...match,
+        san,
+        uci: match.from + match.to + (match.promotion || ''),
+        fen: this.fen(),
+      };
+    }
+
+    moveSan(sanStr) {
+      const clean = String(sanStr || '')
+        .trim()
+        .replace(/[+#?!]+$/g, '')
+        .replace(/0-0-0/g, 'O-O-O')
+        .replace(/0-0/g, 'O-O');
+      if (!clean) return null;
+
+      const all = this.legalMoves();
+      for (const m of all) {
+        const candidate = this._formatSan(m, all).replace(/[+#?!]+$/g, '');
+        if (candidate === clean) {
+          const fullSan = this._formatSan(m, all);
+          this._commitMove(m);
+          return {
+            ...m,
+            san: fullSan,
+            uci: m.from + m.to + (m.promotion || ''),
+            fen: this.fen(),
+          };
+        }
+      }
+      return null;
+    }
+
+    checkedKingSquare() {
+      if (!this.inCheck()) return null;
+      const k = this.findKing(this.turn);
+      return k ? rcToSq(k[0], k[1]) : null;
+    }
+
+    isGameOver() {
+      return this.legalMoves().length === 0;
+    }
+  }
+
+  root.GambitChess = ChessEngine;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = ChessEngine;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</file>
+
+<file path="extension/crop-overlay.js">
+// GambitLens — Webpage Drag-to-Select Chess Diagram Overlay
+(() => {
+  if (window.__GAMBITLENS_CROP_ACTIVE__) return;
+  window.__GAMBITLENS_CROP_ACTIVE__ = true;
+
+  const overlay = document.createElement('div');
+  overlay.id = '__gambitlens_crop_overlay__';
+  Object.assign(overlay.style, {
+    position: 'fixed',
+    inset: '0',
+    zIndex: '2147483647',
+    background: 'rgba(15, 23, 42, 0.32)',
+    cursor: 'crosshair',
+    userSelect: 'none',
+  });
+
+  const banner = document.createElement('div');
+  banner.textContent = 'GambitLens: Drag a box around the chessboard diagram (Esc to cancel)';
+  Object.assign(banner.style, {
+    position: 'fixed',
+    top: '14px',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    background: '#0F172A',
+    color: '#FFFFFF',
+    padding: '8px 14px',
+    borderRadius: '8px',
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+    fontSize: '12px',
+    fontWeight: '600',
+    boxShadow: '0 4px 16px rgba(0,0,0,0.28)',
+    pointerEvents: 'none',
+  });
+
+  const box = document.createElement('div');
+  Object.assign(box.style, {
+    position: 'fixed',
+    border: '2px solid #2563EB',
+    background: 'rgba(37, 99, 235, 0.14)',
+    boxShadow: '0 0 0 9999px rgba(15, 23, 42, 0.28)',
+    display: 'none',
+    pointerEvents: 'none',
+  });
+
+  overlay.appendChild(box);
+  overlay.appendChild(banner);
+  document.documentElement.appendChild(overlay);
+
+  let startX = 0;
+  let startY = 0;
+  let dragging = false;
+
+  function cleanup() {
+    window.__GAMBITLENS_CROP_ACTIVE__ = false;
+    window.removeEventListener('keydown', onKeyDown, true);
+    overlay.remove();
+  }
+
+  function onKeyDown(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      cleanup();
+      chrome.runtime.sendMessage({ type: 'REGION_CANCELLED' }).catch(() => {});
+    }
+  }
+
+  window.addEventListener('keydown', onKeyDown, true);
+
+  overlay.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    box.style.display = 'block';
+    box.style.left = startX + 'px';
+    box.style.top = startY + 'px';
+    box.style.width = '0px';
+    box.style.height = '0px';
+  });
+
+  overlay.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const x = Math.min(startX, e.clientX);
+    const y = Math.min(startY, e.clientY);
+    const w = Math.abs(e.clientX - startX);
+    const h = Math.abs(e.clientY - startY);
+    box.style.left = x + 'px';
+    box.style.top = y + 'px';
+    box.style.width = w + 'px';
+    box.style.height = h + 'px';
+  });
+
+  overlay.addEventListener('mouseup', (e) => {
+    if (!dragging) return;
+    dragging = false;
+    const x = Math.min(startX, e.clientX);
+    const y = Math.min(startY, e.clientY);
+    const width = Math.abs(e.clientX - startX);
+    const height = Math.abs(e.clientY - startY);
+    const dpr = window.devicePixelRatio || 1;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    cleanup();
+
+    if (width < 32 || height < 32) {
+      chrome.runtime.sendMessage({ type: 'REGION_CANCELLED' }).catch(() => {});
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'REGION_SELECTED',
+      rect: { x, y, width, height, dpr, vw, vh },
+    });
+  });
+})();
+</file>
+
+<file path="extension/cropper.html">
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>GambitLens — Crop Chess Diagram</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: #0F172A;
+        color: #FFFFFF;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        overflow: auto;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+      .bar {
+        position: sticky;
+        top: 0;
+        width: 100%;
+        padding: 10px 16px;
+        background: #1E293B;
+        border-bottom: 1px solid #334155;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        z-index: 10;
+        font-size: 13px;
+      }
+      .wrap {
+        position: relative;
+        margin: 16px;
+        cursor: crosshair;
+        user-select: none;
+      }
+      img {
+        display: block;
+        max-width: 96vw;
+        height: auto;
+      }
+      .box {
+        position: absolute;
+        border: 2px solid #3B82F6;
+        background: rgba(59, 130, 246, 0.18);
+        display: none;
+        pointer-events: none;
+      }
+      button {
+        background: #334155;
+        color: #FFF;
+        border: none;
+        border-radius: 6px;
+        padding: 6px 12px;
+        cursor: pointer;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="bar">
+      <span>Drag a box around the chessboard diagram to scan into GambitLens</span>
+      <button id="btn-cancel">Cancel</button>
+    </div>
+    <div id="wrap" class="wrap">
+      <img id="shot" alt="Captured tab" />
+      <div id="box" class="box"></div>
+    </div>
+    <script src="cropper.js"></script>
+  </body>
+</html>
+</file>
+
+<file path="extension/cropper.js">
+const imgEl = document.getElementById('shot');
+const wrapEl = document.getElementById('wrap');
+const boxEl = document.getElementById('box');
+
+let startX = 0;
+let startY = 0;
+let dragging = false;
+
+chrome.runtime.sendMessage({ type: 'CROPPER_GET_IMAGE' }, (res) => {
+  if (res && res.dataUrl) {
+    imgEl.src = res.dataUrl;
+  }
+});
+
+document.getElementById('btn-cancel').addEventListener('click', () => {
+  chrome.runtime.sendMessage({ type: 'REGION_CANCELLED' }, () => window.close());
+});
+
+wrapEl.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  const r = imgEl.getBoundingClientRect();
+  dragging = true;
+  startX = e.clientX - r.left;
+  startY = e.clientY - r.top;
+  boxEl.style.display = 'block';
+  boxEl.style.left = startX + 'px';
+  boxEl.style.top = startY + 'px';
+  boxEl.style.width = '0px';
+  boxEl.style.height = '0px';
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (!dragging) return;
+  const r = imgEl.getBoundingClientRect();
+  const cx = Math.max(0, Math.min(r.width, e.clientX - r.left));
+  const cy = Math.max(0, Math.min(r.height, e.clientY - r.top));
+  const x = Math.min(startX, cx);
+  const y = Math.min(startY, cy);
+  boxEl.style.left = x + 'px';
+  boxEl.style.top = y + 'px';
+  boxEl.style.width = Math.abs(cx - startX) + 'px';
+  boxEl.style.height = Math.abs(cy - startY) + 'px';
+});
+
+window.addEventListener('mouseup', (e) => {
+  if (!dragging) return;
+  dragging = false;
+  const r = imgEl.getBoundingClientRect();
+  const cx = Math.max(0, Math.min(r.width, e.clientX - r.left));
+  const cy = Math.max(0, Math.min(r.height, e.clientY - r.top));
+  const x = Math.min(startX, cx);
+  const y = Math.min(startY, cy);
+  const w = Math.abs(cx - startX);
+  const h = Math.abs(cy - startY);
+  if (w < 32 || h < 32) return;
+
+  const scaleX = imgEl.naturalWidth / r.width;
+  const scaleY = imgEl.naturalHeight / r.height;
+  chrome.runtime.sendMessage(
+    {
+      type: 'REGION_SELECTED',
+      rect: {
+        x: x * scaleX,
+        y: y * scaleY,
+        width: w * scaleX,
+        height: h * scaleY,
+        dpr: 1,
+        vw: imgEl.naturalWidth,
+        vh: imgEl.naturalHeight,
+      },
+    },
+    () => window.close()
+  );
+});
+</file>
+
+<file path="native-host/com.gambitlens.stockfish.json">
+{
+  "name": "com.gambitlens.stockfish",
+  "description": "GambitLens Native Stockfish UCI Bridge",
+  "path": "/ABSOLUTE/PATH/TO/gambitlens/native-host/stockfish_host.py",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://nidhipagdiggibmkhcadgfhjgmccklci/"
+  ]
+}
+</file>
+
+<file path="native-host/install_windows.bat">
+@echo off
+setlocal
+set HOST_NAME=com.gambitlens.stockfish
+set EXT_ID=%~1
+if "%EXT_ID%"=="" set EXT_ID=nidhipagdiggibmkhcadgfhjgmccklci
+set SCRIPT_DIR=%~dp0
+set JSON_PATH=%SCRIPT_DIR%%HOST_NAME%.json
+set BRIDGE_PATH=%SCRIPT_DIR%stockfish_host.bat
+set ESCAPED_BRIDGE=%BRIDGE_PATH:\=\\%
+
+(
+echo {
+echo   "name": "%HOST_NAME%",
+echo   "description": "GambitLens Native Stockfish UCI Bridge",
+echo   "path": "%ESCAPED_BRIDGE%",
+echo   "type": "stdio",
+echo   "allowed_origins": [
+echo     "chrome-extension://%EXT_ID%/"
+echo   ]
+echo }
+) > "%JSON_PATH%"
+
+REG ADD "HKCU\Software\Google\Chrome\NativeMessagingHosts\%HOST_NAME%" /ve /t REG_SZ /d "%JSON_PATH%" /f
+echo Registered %HOST_NAME% for extension %EXT_ID% in Windows Registry!
+pause
+</file>
+
+<file path="native-host/requirements.txt">
+chessimg2pos>=0.2.1
+</file>
+
+<file path="native-host/stockfish_host.bat">
+@echo off
+python "%~dp0stockfish_host.py" %*
+</file>
+
+<file path="extension/background.js">
+// GambitLens — Manifest V3 Background Service Worker
+// Manages Chrome Side Panel registration, Native Stockfish UCI host, Context Menus, Commands, and active-tab scans.
+
+const DEFAULT_HOST_NAME = "com.gambitlens.stockfish";
+let nativePort = null;
+let currentHostName = DEFAULT_HOST_NAME;
+let engineReady = false;
+let pendingCommands = [];
+const pendingScanResolvers = new Map();
+
+function configureSidePanel() {
+  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  }
+  if (chrome.sidePanel && chrome.sidePanel.setOptions) {
+    chrome.sidePanel.setOptions({ path: 'sidepanel.html', enabled: true }).catch(() => {});
+  }
+}
+
+function registerContextMenus() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: 'gambitlens-scan-page',
+      title: 'Scan Chess Position to Side Panel',
+      contexts: ['page', 'image', 'frame'],
+    });
+    chrome.contextMenus.create({
+      id: 'gambitlens-scan-region',
+      title: 'Scan Chess Diagram Region (Book / PDF / Image)',
+      contexts: ['page', 'image', 'frame'],
+    });
+    chrome.contextMenus.create({
+      id: 'gambitlens-extract-pgn',
+      title: 'Extract Webpage PGN to Side Panel',
+      contexts: ['page'],
+    });
+    chrome.contextMenus.create({
+      id: 'gambitlens-analyze-selection',
+      title: 'Analyze Selected FEN / PGN in GambitLens',
+      contexts: ['selection'],
+    });
+  });
+}
+
+// Configure Side Panel immediately on service worker wake-up, install, and browser startup
+configureSidePanel();
+
+chrome.runtime.onInstalled.addListener(() => {
+  configureSidePanel();
+  registerContextMenus();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  configureSidePanel();
+  registerContextMenus();
+});
+
+function broadcast(message) {
+  chrome.runtime.sendMessage(message).catch(() => {});
+}
+
+function flushPendingCommands(stockfishPath) {
+  if (!nativePort || !engineReady) return;
+  while (pendingCommands.length > 0) {
+    const item = pendingCommands.shift();
+    try {
+      nativePort.postMessage({
+        command: item.command,
+        stockfishPath: item.stockfishPath || stockfishPath,
+      });
+    } catch (_) {
+      break;
+    }
+  }
+}
+
+function connectNativeStockfish(hostName, stockfishPath) {
+  const targetHost = hostName || DEFAULT_HOST_NAME;
+  if (nativePort && currentHostName === targetHost) {
+    return nativePort;
+  }
+  disconnectNativeStockfish();
+  currentHostName = targetHost;
+  engineReady = false;
+  pendingCommands = [];
+
+  try {
+    nativePort = chrome.runtime.connectNative(currentHostName);
+
+    nativePort.onMessage.addListener((msg) => {
+      if (!msg) return;
+      if (msg.scanResult && msg.scanResult.requestId) {
+        const resolver = pendingScanResolvers.get(msg.scanResult.requestId);
+        if (resolver) {
+          pendingScanResolvers.delete(msg.scanResult.requestId);
+          resolver({ ok: true, result: msg.scanResult });
+        }
+        return;
+      }
+      if (msg.scanError && msg.scanError.requestId) {
+        const resolver = pendingScanResolvers.get(msg.scanError.requestId);
+        if (resolver) {
+          pendingScanResolvers.delete(msg.scanError.requestId);
+          resolver({ ok: false, error: msg.scanError.error || 'Native image scan failed.' });
+        }
+        return;
+      }
+      if (msg.pong) {
+        broadcast({
+          type: 'NATIVE_STATUS',
+          connected: true,
+          hostName: currentHostName,
+          binaryPath: msg.binaryPath || '',
+        });
+        return;
+      }
+      if (typeof msg.line === 'string') {
+        if (msg.line === 'uciok') {
+          nativePort.postMessage({ command: 'isready', stockfishPath });
+        } else if (msg.line === 'readyok') {
+          engineReady = true;
+          broadcast({ type: 'NATIVE_STATUS', connected: true, hostName: currentHostName });
+          flushPendingCommands(stockfishPath);
+        }
+        broadcast({ type: 'STOCKFISH_LINE', line: msg.line });
+      } else if (msg.error) {
+        engineReady = false;
+        broadcast({
+          type: 'NATIVE_STATUS',
+          connected: false,
+          error: msg.error,
+          hostName: currentHostName,
+        });
+      }
+    });
+
+    nativePort.onDisconnect.addListener(() => {
+      const err = chrome.runtime.lastError
+        ? chrome.runtime.lastError.message
+        : 'Native host disconnected';
+      nativePort = null;
+      engineReady = false;
+      pendingCommands = [];
+      for (const [id, resolver] of pendingScanResolvers.entries()) {
+        pendingScanResolvers.delete(id);
+        resolver({ ok: false, error: err });
+      }
+      broadcast({
+        type: 'NATIVE_STATUS',
+        connected: false,
+        error: err,
+        hostName: currentHostName,
+      });
+    });
+
+    nativePort.postMessage({ command: 'uci', stockfishPath });
+    return nativePort;
+  } catch (err) {
+    nativePort = null;
+    engineReady = false;
+    broadcast({
+      type: 'NATIVE_STATUS',
+      connected: false,
+      error: String(err),
+      hostName: currentHostName,
+    });
+    return null;
+  }
+}
+
+function disconnectNativeStockfish() {
+  if (nativePort) {
+    try {
+      nativePort.postMessage({ command: 'quit' });
+      nativePort.disconnect();
+    } catch (_) {}
+    nativePort = null;
+  }
+  engineReady = false;
+  pendingCommands = [];
+}
+
+function isRestrictedUrl(url) {
+  if (!url) return true;
+  return (
+    url.startsWith('chrome://') ||
+    url.startsWith('chrome-extension://') ||
+    url.startsWith('edge://') ||
+    url.startsWith('about:') ||
+    url.startsWith('https://chrome.google.com/webstore') ||
+    url.startsWith('https://chromewebstore.google.com')
+  );
+}
+
+async function scanActiveTab(tabId, selectionText) {
+  let targetTab = null;
+  if (tabId) {
+    try {
+      targetTab = await chrome.tabs.get(tabId);
+    } catch (_) {}
+  }
+  if (!targetTab) {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    targetTab = tabs[0] || null;
+  }
+  if (!targetTab || !targetTab.id) {
+    return { ok: false, error: 'No active browser tab found.' };
+  }
+  if (isRestrictedUrl(targetTab.url || '')) {
+    return {
+      ok: false,
+      error: 'Cannot scan internal Chrome pages. Open a chess website (e.g. Lichess or Chess.com) first.',
+    };
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: targetTab.id },
+      files: ['content.js'],
+    });
+    const result = await chrome.tabs.sendMessage(targetTab.id, {
+      type: 'SCAN_CHESS_PAGE',
+      selectionText: selectionText || '',
+    });
+    if (result && result.ok && result.data) {
+      // Persist latest scan so cold-opened Side Panel never misses the payload
+      await chrome.storage.local.set({
+        gambitlens_last_scan: { ...result.data, scannedAt: Date.now() },
+      });
+      broadcast({ type: 'SCANNED_POSITION', payload: result.data });
+    }
+    return result || { ok: false, error: 'No response from webpage scanner.' };
+  } catch (err) {
+    return { ok: false, error: 'Unable to scan this page: ' + String(err) };
+  }
+}
+
+let pendingCrop = null;
+
+async function startRegionScan(tabId) {
+  let targetTab = null;
+  if (tabId) {
+    try {
+      targetTab = await chrome.tabs.get(tabId);
+    } catch (_) {}
+  }
+  if (!targetTab) {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    targetTab = tabs[0] || null;
+  }
+  if (!targetTab || !targetTab.id) {
+    return { ok: false, error: 'No active browser tab found.' };
+  }
+
+  let dataUrl = null;
+  try {
+    dataUrl = await chrome.tabs.captureVisibleTab(targetTab.windowId, { format: 'png' });
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        'Could not capture tab screenshot (' +
+        String(err) +
+        '). For local file:// PDFs, enable "Allow access to file URLs" in chrome://extensions.',
+    };
+  }
+
+  let site = 'PDF / Book';
+  try {
+    site = new URL(targetTab.url || '').hostname || 'Local PDF / Image';
+  } catch (_) {}
+
+  pendingCrop = {
+    dataUrl,
+    site,
+    title: targetTab.title || 'Book Diagram Scan',
+  };
+  await chrome.storage.local.set({ gambitlens_pending_crop: pendingCrop });
+
+  if (!isRestrictedUrl(targetTab.url || '')) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        files: ['crop-overlay.js'],
+      });
+      return { ok: true, mode: 'overlay' };
+    } catch (_) {
+      // Fall through to extension cropper tab (e.g. built-in PDF viewer)
+    }
+  }
+
+  await chrome.tabs.create({ url: chrome.runtime.getURL('cropper.html') });
+  return { ok: true, mode: 'cropper-tab' };
+}
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (tab && tab.windowId && chrome.sidePanel && chrome.sidePanel.open) {
+    chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+  }
+  if (info.menuItemId === 'gambitlens-scan-region') {
+    await startRegionScan(tab && tab.id);
+  } else if (info.menuItemId === 'gambitlens-analyze-selection') {
+    await scanActiveTab(tab && tab.id, info.selectionText || '');
+  } else {
+    await scanActiveTab(tab && tab.id, '');
+  }
+});
+
+chrome.commands.onCommand.addListener(async (command) => {
+  if (command === 'scan-page') {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const activeTab = tabs[0];
+    if (activeTab && activeTab.windowId && chrome.sidePanel && chrome.sidePanel.open) {
+      chrome.sidePanel.open({ windowId: activeTab.windowId }).catch(() => {});
+    }
+    await scanActiveTab(activeTab && activeTab.id, '');
+  } else if (command === 'toggle-engine') {
+    broadcast({ type: 'COMMAND_TOGGLE_ENGINE' });
+  } else if (command === 'flip-board') {
+    broadcast({ type: 'COMMAND_FLIP_BOARD' });
+  }
+});
+
+chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+  if (!request || !request.type) return false;
+
+  if (request.type === 'PING_NATIVE') {
+    const port = connectNativeStockfish(request.hostName || DEFAULT_HOST_NAME, request.stockfishPath);
+    if (!port) {
+      sendResponse({ ok: false, error: 'Could not connect to native messaging host.' });
+      return true;
+    }
+    try {
+      port.postMessage({ ping: true, stockfishPath: request.stockfishPath });
+      sendResponse({ ok: true });
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err) });
+    }
+    return true;
+  }
+
+  if (request.type === 'ANALYZE_POSITION') {
+    const port = connectNativeStockfish(request.hostName || currentHostName, request.stockfishPath);
+    if (!port) {
+      sendResponse({ ok: false, error: 'Native Stockfish host is not connected.' });
+      return true;
+    }
+    const cmds = [
+      'stop',
+      'setoption name Threads value ' + (request.threads || 4),
+      'setoption name Hash value ' + (request.hashMb || 256),
+      'setoption name MultiPV value ' + (request.multiPv || 3),
+      'position fen ' + request.fen,
+      'go depth ' + (request.depth || 18),
+    ];
+    if (engineReady) {
+      for (const command of cmds) {
+        port.postMessage({ command, stockfishPath: request.stockfishPath });
+      }
+    } else {
+      pendingCommands = cmds.map((command) => ({
+        command,
+        stockfishPath: request.stockfishPath,
+      }));
+    }
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  if (request.type === 'SEND_UCI') {
+    const port = connectNativeStockfish(request.hostName || currentHostName, request.stockfishPath);
+    if (!port) {
+      sendResponse({ ok: false, error: 'Native Stockfish host is not connected.' });
+      return true;
+    }
+    if (engineReady || request.command === 'stop' || request.command === 'uci') {
+      port.postMessage({ command: request.command, stockfishPath: request.stockfishPath });
+    } else {
+      pendingCommands.push({ command: request.command, stockfishPath: request.stockfishPath });
+    }
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  if (request.type === 'DISCONNECT_NATIVE') {
+    disconnectNativeStockfish();
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  if (request.type === 'TRIGGER_SCAN') {
+    scanActiveTab(null, '').then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (request.type === 'START_REGION_SCAN') {
+    startRegionScan(null).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (request.type === 'SCAN_IMAGE_NATIVE' && request.dataUrl) {
+    const port = connectNativeStockfish(request.hostName || currentHostName, request.stockfishPath);
+    if (!port) {
+      sendResponse({ ok: false, error: 'Native host is not connected.' });
+      return true;
+    }
+    const requestId = 'scan_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+    const timer = setTimeout(() => {
+      const resolver = pendingScanResolvers.get(requestId);
+      if (resolver) {
+        pendingScanResolvers.delete(requestId);
+        resolver({ ok: false, error: 'Native image scan timed out.' });
+      }
+    }, 15000);
+    pendingScanResolvers.set(requestId, (payload) => {
+      clearTimeout(timer);
+      sendResponse(payload);
+    });
+    try {
+      port.postMessage({ scanImage: request.dataUrl, requestId });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingScanResolvers.delete(requestId);
+      sendResponse({ ok: false, error: String(err) });
+    }
+    return true;
+  }
+
+  if (request.type === 'CROPPER_GET_IMAGE') {
+    if (pendingCrop && pendingCrop.dataUrl) {
+      sendResponse({ dataUrl: pendingCrop.dataUrl });
+    } else {
+      chrome.storage.local.get(['gambitlens_pending_crop'], (res) => {
+        sendResponse({
+          dataUrl: res.gambitlens_pending_crop ? res.gambitlens_pending_crop.dataUrl : null,
+        });
+      });
+    }
+    return true;
+  }
+
+  if (request.type === 'REGION_SELECTED' && request.rect) {
+    const finish = (cropInfo) => {
+      if (!cropInfo || !cropInfo.dataUrl) {
+        sendResponse({ ok: false });
+        return;
+      }
+      const payload = {
+        dataUrl: cropInfo.dataUrl,
+        rect: request.rect,
+        site: cropInfo.site || 'Book / PDF',
+        title: cropInfo.title || 'Diagram Scan',
+        capturedAt: Date.now(),
+      };
+      pendingCrop = null;
+      chrome.storage.local.remove(['gambitlens_pending_crop']);
+      chrome.storage.local.set({ gambitlens_last_crop: payload });
+      broadcast({ type: 'REGION_CAPTURED', payload });
+      sendResponse({ ok: true });
+    };
+
+    if (pendingCrop && pendingCrop.dataUrl) {
+      finish(pendingCrop);
+    } else {
+      chrome.storage.local.get(['gambitlens_pending_crop'], (res) => {
+        finish(res.gambitlens_pending_crop || null);
+      });
+    }
+    return true;
+  }
+
+  if (request.type === 'REGION_CANCELLED') {
+    pendingCrop = null;
+    chrome.storage.local.remove(['gambitlens_pending_crop']);
+    broadcast({ type: 'REGION_CANCELLED' });
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  return false;
+});
+</file>
+
+<file path="extension/content.js">
+// GambitLens — Active Tab DOM Chess Position & PGN Scanner
+// Supports Lichess (cg-board), Chess.com (wc-chess-board & shadow DOM), generic 8x8/Unicode boards, and FEN/PGN blocks.
+
+(() => {
+  if (window.__GAMBITLENS_CONTENT_INSTALLED__) return;
+  window.__GAMBITLENS_CONTENT_INSTALLED__ = true;
+
+  const PIECE_MAP = {
+    'white king': 'K', 'white queen': 'Q', 'white rook': 'R',
+    'white bishop': 'B', 'white knight': 'N', 'white pawn': 'P',
+    'black king': 'k', 'black queen': 'q', 'black rook': 'r',
+    'black bishop': 'b', 'black knight': 'n', 'black pawn': 'p',
+    wk: 'K', wq: 'Q', wr: 'R', wb: 'B', wn: 'N', wp: 'P',
+    bk: 'k', bq: 'q', br: 'r', bb: 'b', bn: 'n', bp: 'p',
+    '♔': 'K', '♕': 'Q', '♖': 'R', '♗': 'B', '♘': 'N', '♙': 'P',
+    '♚': 'k', '♛': 'q', '♜': 'r', '♝': 'b', '♞': 'n', '♟': 'p',
+  };
+
+  function gridToPlacement(grid) {
+    return grid
+      .map((row) => {
+        let out = '';
+        let empty = 0;
+        for (const cell of row) {
+          if (!cell) empty++;
+          else {
+            if (empty) { out += String(empty); empty = 0; }
+            out += cell;
+          }
+        }
+        if (empty) out += String(empty);
+        return out;
+      })
+      .join('/');
+  }
+
+  function inferCastlingRights(grid) {
+    let rights = '';
+    if (grid[7][4] === 'K' && grid[7][7] === 'R') rights += 'K';
+    if (grid[7][4] === 'K' && grid[7][0] === 'R') rights += 'Q';
+    if (grid[0][4] === 'k' && grid[0][7] === 'r') rights += 'k';
+    if (grid[0][4] === 'k' && grid[0][0] === 'r') rights += 'q';
+    return rights || '-';
+  }
+
+  function flashElement(el) {
+    if (!el) return;
+    const prevOutline = el.style.outline;
+    const prevOffset = el.style.outlineOffset;
+    el.style.outline = '3px solid #1E40AF';
+    el.style.outlineOffset = '2px';
+    setTimeout(() => {
+      el.style.outline = prevOutline;
+      el.style.outlineOffset = prevOffset;
+    }, 850);
+  }
+
+  function pickLargestVisible(elements) {
+    let best = null;
+    let bestArea = 0;
+    elements.forEach((el) => {
+      const rect = el.getBoundingClientRect();
+      const area = rect.width * rect.height;
+      if (rect.width >= 100 && rect.height >= 100 && area > bestArea) {
+        best = el;
+        bestArea = area;
+      }
+    });
+    return best;
+  }
+
+  function scanLichess() {
+    const board = pickLargestVisible(document.querySelectorAll('cg-board'));
+    if (!board) return null;
+    const rect = board.getBoundingClientRect();
+    const container = board.closest('.cg-wrap');
+    const isFlipped = Boolean(container && container.classList.contains('orientation-black'));
+    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    let count = 0;
+
+    board.querySelectorAll('piece').forEach((p) => {
+      const cls = String(p.getAttribute('class') || '').toLowerCase();
+      if (cls.includes('ghost')) return;
+      const color = cls.includes('white') ? 'white' : cls.includes('black') ? 'black' : null;
+      const role = ['king', 'queen', 'rook', 'bishop', 'knight', 'pawn'].find((r) => cls.includes(r));
+      if (!color || !role) return;
+
+      const pRect = p.getBoundingClientRect();
+      const centerX = pRect.left + pRect.width / 2 - rect.left;
+      const centerY = pRect.top + pRect.height / 2 - rect.top;
+      const colVisual = Math.floor((centerX / rect.width) * 8);
+      const rowVisual = Math.floor((centerY / rect.height) * 8);
+      const col = isFlipped ? 7 - colVisual : colVisual;
+      const row = isFlipped ? 7 - rowVisual : rowVisual;
+      if (row >= 0 && row < 8 && col >= 0 && col < 8) {
+        grid[row][col] = PIECE_MAP[color + ' ' + role];
+        count++;
+      }
+    });
+
+    if (count < 2) return null;
+    flashElement(board);
+
+    const movesSan = Array.from(document.querySelectorAll('l4x kwdb, rm6 l4x kwdb, .tview2 move'))
+      .map((n) => (n.textContent || '').trim().replace(/[?!]+$/g, ''))
+      .filter((t) => t && !/^\d+\.?/.test(t) && !/^\$/.test(t));
+
+    const turn = movesSan.length % 2 === 1 ? 'b' : 'w';
+    const castling = inferCastlingRights(grid);
+    return {
+      fen: gridToPlacement(grid) + ' ' + turn + ' ' + castling + ' - 0 ' + (Math.floor(movesSan.length / 2) + 1),
+      movesSan,
+      fromStartPos: movesSan.length > 0 && !location.pathname.includes('/training'),
+      orientation: isFlipped ? 'b' : 'w',
+      detector: 'Lichess cg-board DOM',
+      site: location.hostname,
+      title: document.title,
+    };
+  }
+
+  function scanChessCom() {
+    const board = pickLargestVisible(document.querySelectorAll('wc-chess-board, chess-board'));
+    if (!board) return null;
+    const isFlipped = board.classList.contains('flipped');
+    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    let count = 0;
+
+    const searchRoot = board.shadowRoot || board;
+    searchRoot.querySelectorAll('.piece').forEach((el) => {
+      const classes = Array.from(el.classList);
+      const sqClass = classes.find((c) => /^square-[1-8][1-8]$/.test(c));
+      const pieceClass = classes.find((c) => /^[wb][kqrbnp]$/i.test(c));
+      if (!sqClass || !pieceClass) return;
+      const col = Number(sqClass[7]) - 1;
+      const row = 8 - Number(sqClass[8]);
+      const mapped = PIECE_MAP[pieceClass.toLowerCase()];
+      if (mapped && row >= 0 && row < 8 && col >= 0 && col < 8) {
+        grid[row][col] = mapped;
+        count++;
+      }
+    });
+
+    if (count < 2) return null;
+    flashElement(board);
+
+    const moveNodes = document.querySelectorAll(
+      'wc-simple-move-list .node, .main-line-ply, .move-text-component'
+    );
+    const movesSan = Array.from(moveNodes)
+      .map((el) => {
+        const fig = el.querySelector('[data-figurine]');
+        const prefix = fig ? fig.getAttribute('data-figurine') || '' : '';
+        const text = (el.textContent || '').trim().replace(/^\d+\.+\s*/, '').replace(/[?!]+$/g, '');
+        if (!text) return '';
+        if (prefix && !/^[KQRBN]/.test(text)) return prefix + text;
+        return text;
+      })
+      .filter(Boolean);
+
+    const turn = movesSan.length % 2 === 1 ? 'b' : 'w';
+    const castling = inferCastlingRights(grid);
+    return {
+      fen: gridToPlacement(grid) + ' ' + turn + ' ' + castling + ' - 0 ' + (Math.floor(movesSan.length / 2) + 1),
+      movesSan,
+      fromStartPos: movesSan.length > 0 && !location.pathname.includes('/puzzles'),
+      orientation: isFlipped ? 'b' : 'w',
+      detector: 'Chess.com wc-chess-board DOM',
+      site: location.hostname,
+      title: document.title,
+    };
+  }
+
+  function scanGenericBoard() {
+    const board = document.querySelector('[data-chess-board]');
+    const squareNodes = (board || document).querySelectorAll('[data-square]');
+    if (squareNodes.length < 16) return null;
+
+    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    let count = 0;
+    squareNodes.forEach((el) => {
+      const sq = (el.getAttribute('data-square') || '').toLowerCase();
+      if (!/^[a-h][1-8]$/.test(sq)) return;
+      const col = sq.charCodeAt(0) - 97;
+      const row = 8 - Number(sq[1]);
+      const attrPiece = (el.getAttribute('data-piece') || '').toLowerCase();
+      if (attrPiece && PIECE_MAP[attrPiece]) {
+        grid[row][col] = PIECE_MAP[attrPiece];
+        count++;
+        return;
+      }
+      const txt = (el.textContent || '').trim();
+      for (const ch of txt) {
+        if (PIECE_MAP[ch]) {
+          grid[row][col] = PIECE_MAP[ch];
+          count++;
+          break;
+        }
+      }
+    });
+
+    if (count < 2) return null;
+    if (board) flashElement(board);
+    const castling = inferCastlingRights(grid);
+    return {
+      fen: gridToPlacement(grid) + ' w ' + castling + ' - 0 1',
+      movesSan: [],
+      fromStartPos: false,
+      orientation: 'w',
+      detector: 'HTML 8x8 Chess DOM',
+      site: location.hostname,
+      title: document.title,
+    };
+  }
+
+  function parsePgnMovesFromText(rawText) {
+    if (!rawText) return null;
+    const fenTag = rawText.match(/\[FEN\s+"([^"]+)"\]/);
+    const stripped = rawText
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\{[^}]*\}/g, ' ')
+      .replace(/\([^)]*\)/g, ' ');
+    const moveStart = stripped.search(/\b1\.\s*[a-hKQRBNO]/);
+    if (moveStart === -1 && !fenTag) return null;
+    const body = moveStart !== -1 ? stripped.slice(moveStart) : stripped;
+    const tokens = body
+      .replace(/\d+\.\.\./g, ' ')
+      .replace(/\d+\./g, ' ')
+      .split(/\s+/)
+      .map((t) => t.trim().replace(/[?!]+$/g, ''))
+      .filter(
+        (t) =>
+          t &&
+          !/^(1-0|0-1|1\/2-1\/2|\*)$/.test(t) &&
+          !/^\$\d+$/.test(t) &&
+          /^(O-O(-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](=[QRBN])?[+#]?)$/.test(t)
+      );
+    if (tokens.length < 2 && !fenTag) return null;
+    return {
+      fen: fenTag ? fenTag[1].trim() : 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      movesSan: tokens,
+      fromStartPos: !fenTag,
+    };
+  }
+
+  function scanTextFenOrPgn(rawText, label) {
+    if (!rawText) return null;
+    const pgn = parsePgnMovesFromText(rawText);
+    if (pgn && pgn.movesSan.length >= 2) {
+      return {
+        fen: pgn.fen,
+        movesSan: pgn.movesSan,
+        fromStartPos: pgn.fromStartPos,
+        orientation: 'w',
+        detector: label + ' (PGN)',
+        site: location.hostname,
+        title: document.title,
+      };
+    }
+    const fenMatch = rawText.match(
+      /([rnbqkpRNBQKP1-8]+\/){7}[rnbqkpRNBQKP1-8]+\s+[wb]\s+[-KQkq]+\s+[-a-h1-8]+(?:\s+\d+\s+\d+)?/
+    );
+    if (fenMatch) {
+      return {
+        fen: fenMatch[0].trim(),
+        movesSan: [],
+        fromStartPos: false,
+        orientation: 'w',
+        detector: label,
+        site: location.hostname,
+        title: document.title,
+      };
+    }
+    return null;
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === 'SCAN_CHESS_PAGE') {
+      const fromSelection = scanTextFenOrPgn(msg.selectionText, 'Selected FEN Text');
+      const result =
+        fromSelection ||
+        scanLichess() ||
+        scanChessCom() ||
+        scanGenericBoard() ||
+        scanTextFenOrPgn(document.body ? document.body.innerText : '', 'Page Text FEN Scanner');
+
+      if (result) {
+        sendResponse({ ok: true, data: result });
+      } else {
+        sendResponse({ ok: false, error: 'No chessboard or FEN found on this page.' });
+      }
+      return true;
+    }
+    return false;
+  });
+})();
+</file>
+
+<file path="extension/manifest.json">
+{
+  "manifest_version": 3,
+  "name": "GambitLens",
+  "version": "1.1.0",
+  "description": "Chrome Side Panel chess scanner and native Stockfish UCI analyzer with webpage PGN extraction.",
+  "permissions": [
+    "sidePanel",
+    "nativeMessaging",
+    "activeTab",
+    "tabs",
+    "scripting",
+    "storage",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open GambitLens Side Panel",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "scan-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "Scan chess position from active webpage into Side Panel"
+    },
+    "toggle-engine": {
+      "suggested_key": {
+        "default": "Alt+Shift+E",
+        "mac": "Alt+Shift+E"
+      },
+      "description": "Start or pause native Stockfish evaluation"
+    },
+    "flip-board": {
+      "suggested_key": {
+        "default": "Alt+Shift+F",
+        "mac": "Alt+Shift+F"
+      },
+      "description": "Flip board perspective in Side Panel"
+    }
+  }
+}
+</file>
+
+<file path="extension/sidepanel.css">
+/* GambitLens — Clean Crisp Light Studio Chrome Side Panel Styles */
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: #F8F9FB;
+  color: #0F172A;
+  font-size: 13px;
+}
+.hidden { display: none !important; }
+.sp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  background: #FFFFFF;
+  border-bottom: 1px solid #E4E7EC;
+}
+.header-meta { min-width: 0; flex: 1; }
+.header-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.sp-header h1 { margin: 0; font-size: 14px; font-weight: 700; }
+.sp-header p {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: #64748B;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sp-main { padding: 12px 14px; display: flex; flex-direction: column; gap: 11px; }
+.btn-primary {
+  background: #1E40AF; color: #FFFFFF; border: 1px solid #1E3A8A; border-radius: 6px;
+  padding: 7px 10px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.btn-primary:hover { background: #1D3A9A; }
+.btn-outline {
+  background: #FFFFFF; color: #1E40AF; border: 1px solid #93C5FD; border-radius: 6px;
+  padding: 6px 9px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+.btn-outline:hover { background: #EFF6FF; border-color: #3B82F6; }
+.btn-secondary {
+  flex: 1; background: #FFFFFF; color: #0F172A; border: 1px solid #94A3B8;
+  border-radius: 6px; padding: 6px 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+.btn-secondary:hover { background: #F1F5F9; border-color: #64748B; }
+.btn-secondary.active {
+  background: #EFF6FF; color: #1E40AF; border-color: #2563EB; font-weight: 600;
+}
+.btn-inline {
+  background: #FFFFFF; color: #0F172A; border: 1px solid #94A3B8;
+  border-radius: 6px; padding: 6px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+.btn-inline:hover { background: #F1F5F9; border-color: #64748B; }
+.board-row { display: flex; gap: 8px; align-items: stretch; }
+.eval-bar {
+  position: relative; width: 26px; border-radius: 5px; overflow: hidden;
+  background: #1E242E; border: 1px solid #D8DEE6; display: flex; flex-direction: column; justify-content: flex-end;
+}
+.eval-white { width: 100%; background: #FFFFFF; transition: height 220ms ease; }
+.eval-label {
+  position: absolute; left: 0; right: 0; text-align: center;
+  font-family: ui-monospace, monospace; font-size: 9px; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.eval-label.dark-text { bottom: 4px; color: #0F172A; }
+.eval-label.light-text { top: 4px; color: #F8FAFC; }
+.chess-board {
+  position: relative; flex: 1; aspect-ratio: 1;
+  border: 1px solid #D8DEE6; border-radius: 6px; overflow: hidden;
+  user-select: none; background: #F3EFE6;
+}
+.board-grid {
+  display: grid; grid-template-columns: repeat(8, 1fr);
+  grid-template-rows: repeat(8, 1fr); width: 100%; height: 100%;
+}
+.sq {
+  position: relative; display: flex; align-items: center; justify-content: center;
+  user-select: none; cursor: pointer;
+}
+.sq.light { background: #F3EFE6; }
+.sq.dark { background: #B5C2B7; }
+.sq.light.last-move { background: #DDE8F8; }
+.sq.dark.last-move { background: #9EB7D8; }
+.sq.selected { background: #93B4F5 !important; }
+.sq-check {
+  position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(circle, rgba(220,38,38,0.52) 0%, rgba(220,38,38,0.12) 70%, transparent 100%);
+}
+.legal-dot {
+  width: 28%; height: 28%; border-radius: 999px;
+  background: rgba(30, 64, 175, 0.35); pointer-events: none; z-index: 20;
+}
+.legal-capture {
+  position: absolute; inset: 7%; border-radius: 999px;
+  border: 3px solid rgba(30, 64, 175, 0.45); pointer-events: none; z-index: 20;
+}
+.coord-rank {
+  position: absolute; top: 2px; left: 4px;
+  font-family: ui-monospace, monospace; font-size: 9px; font-weight: 600;
+  line-height: 1; pointer-events: none;
+}
+.coord-file {
+  position: absolute; bottom: 2px; right: 4px;
+  font-family: ui-monospace, monospace; font-size: 9px; font-weight: 600;
+  line-height: 1; pointer-events: none;
+}
+.sq.light .coord-rank, .sq.light .coord-file { color: #6B7D6E; }
+.sq.dark .coord-rank, .sq.dark .coord-file { color: #F3EFE6; }
+.piece-wrap {
+  width: 86%; height: 86%; z-index: 10;
+  display: flex; align-items: center; justify-content: center;
+}
+.piece-wrap.draggable { cursor: grab; }
+.piece-wrap.draggable:active { cursor: grabbing; }
+.piece-wrap svg { width: 100%; height: 100%; display: block; pointer-events: none; }
+.board-arrows {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  pointer-events: none; z-index: 30;
+}
+.promo-picker {
+  position: absolute; inset: 0; z-index: 40;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+}
+.promo-btn {
+  width: 48px; height: 48px; border-radius: 8px;
+  border: 1px solid #CBD5E1; background: #FFFFFF; cursor: pointer;
+  padding: 5px; display: flex; align-items: center; justify-content: center;
+}
+.promo-btn:hover { background: #EFF6FF; border-color: #1E40AF; }
+.promo-btn svg { width: 100%; height: 100%; }
+.nav-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.turn-badge {
+  font-size: 11px; font-weight: 600; color: #334155;
+  background: #FFFFFF; border: 1px solid #E4E7EC; border-radius: 999px;
+  padding: 3px 9px;
+}
+.nav-btns { display: flex; gap: 4px; }
+.btn-nav {
+  background: #FFFFFF; color: #0F172A; border: 1px solid #94A3B8;
+  border-radius: 5px; padding: 3px 8px; font-family: ui-monospace, monospace;
+  font-size: 11px; font-weight: 600; cursor: pointer;
+  box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04);
+}
+.btn-nav:hover:not(:disabled) { background: #F1F5F9; border-color: #64748B; }
+.btn-nav:disabled { opacity: 0.45; cursor: default; }
+.toolbar { display: flex; gap: 6px; }
+.editor-panel {
+  background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px;
+  padding: 9px 10px; display: flex; flex-direction: column; gap: 8px;
+}
+.piece-palette {
+  display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px;
+}
+.pal-btn {
+  aspect-ratio: 1; border: 1px solid #E2E8F0; border-radius: 6px;
+  background: #F8FAFC; cursor: pointer; padding: 3px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 600; color: #64748B;
+}
+.pal-btn:hover { background: #F1F5F9; }
+.pal-btn.selected { border-color: #1E40AF; background: #DBEAFE; color: #1E40AF; }
+.pal-btn svg { width: 100%; height: 100%; }
+.panel-section { border-top: 1px solid #E4E7EC; padding-top: 10px; display: flex; flex-direction: column; gap: 7px; }
+.section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.section-head h2 { margin: 0; font-size: 12px; font-weight: 600; }
+.mono-muted { font-family: ui-monospace, monospace; font-size: 11px; color: #64748B; font-variant-numeric: tabular-nums; }
+.pv-list { border: 1px solid #E4E7EC; border-radius: 6px; background: #FFFFFF; overflow: hidden; }
+.pv-row {
+  display: flex; gap: 10px; padding: 7px 10px; border-bottom: 1px solid #EEF0F4;
+  font-family: ui-monospace, monospace; font-size: 11px; font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.pv-row:hover { background: #F8FAFC; }
+.pv-row:last-child { border-bottom: none; }
+.pv-score { font-weight: 700; width: 46px; flex-shrink: 0; color: #15803D; }
+.pv-score.neg { color: #B91C1C; }
+.empty-row { padding: 10px; color: #64748B; font-size: 12px; line-height: 1.4; }
+textarea, input[type="text"], input[type="number"], input[type="password"] {
+  width: 100%; font-family: ui-monospace, monospace; font-size: 11px;
+  border: 1px solid #D8DEE6; border-radius: 6px; padding: 7px 9px; background: #FFFFFF; color: #0F172A;
+}
+.fen-row { display: flex; gap: 6px; }
+.config-grid { display: grid; grid-template-columns: 1fr 72px; gap: 8px; }
+.config-grid label, .config-full { display: flex; flex-direction: column; gap: 4px; }
+.config-grid span, .config-full span { font-size: 11px; color: #64748B; }
+.btn-group { display: flex; gap: 5px; }
+.link-btn {
+  background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 5px;
+  color: #1E40AF; font-size: 11px; font-weight: 600; cursor: pointer;
+  padding: 3px 7px; line-height: 1.2;
+  box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04);
+}
+.link-btn:hover { background: #EFF6FF; border-color: #3B82F6; }
+.link-btn.danger { color: #B91C1C; border-color: #FECACA; }
+.link-btn.danger:hover { background: #FEF2F2; border-color: #EF4444; }
+.saved-list { display: flex; flex-direction: column; gap: 6px; }
+.saved-item {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 8px 10px; background: #FFFFFF; border: 1px solid #E4E7EC; border-radius: 6px;
+}
+.saved-title { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</file>
+
+<file path="extension/sidepanel.html">
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GambitLens</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="sp-header">
+      <div class="header-meta">
+        <h1>GambitLens</h1>
+        <p id="status-subtitle">Native Stockfish · Ready</p>
+      </div>
+      <div class="header-actions">
+        <button id="btn-scan-region" class="btn-outline" title="Crop chess diagram from a PDF, book, or image">Scan Book</button>
+        <button id="btn-scan" class="btn-primary" title="Scan active tab DOM (Alt+Shift+S)">Scan Page</button>
+      </div>
+    </header>
+
+    <main class="sp-main">
+      <section class="board-row">
+        <div class="eval-bar" aria-label="Evaluation bar">
+          <div id="eval-white" class="eval-white" style="height: 50%"></div>
+          <span id="eval-label" class="eval-label dark-text">0.00</span>
+        </div>
+        <div id="board" class="chess-board" aria-label="Interactive chessboard">
+          <div id="board-grid" class="board-grid"></div>
+          <svg id="board-arrows" class="board-arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+          <div id="promo-picker" class="promo-picker hidden" role="dialog" aria-label="Choose promotion piece"></div>
+        </div>
+      </section>
+
+      <section class="nav-row">
+        <span id="turn-badge" class="turn-badge">White to move</span>
+        <div class="nav-btns">
+          <button id="btn-nav-start" class="btn-nav" title="First position">|&lt;</button>
+          <button id="btn-nav-prev" class="btn-nav" title="Previous move">&lt;</button>
+          <button id="btn-nav-next" class="btn-nav" title="Next move">&gt;</button>
+          <button id="btn-nav-end" class="btn-nav" title="Latest move">&gt;|</button>
+        </div>
+      </section>
+
+      <section class="toolbar">
+        <button id="btn-analyze" class="btn-secondary">Analyze</button>
+        <button id="btn-stop" class="btn-secondary">Stop</button>
+        <button id="btn-flip" class="btn-secondary">Flip</button>
+        <button id="btn-edit" class="btn-secondary">Edit</button>
+        <button id="btn-save" class="btn-secondary">Save</button>
+      </section>
+
+      <section id="editor-panel" class="editor-panel hidden">
+        <div class="section-head">
+          <h2>Board Editor</h2>
+          <div class="btn-group">
+            <button id="btn-turn-toggle" class="link-btn">Turn: White</button>
+            <button id="btn-editor-start" class="link-btn">Start</button>
+            <button id="btn-editor-clear" class="link-btn danger">Clear</button>
+            <button id="btn-editor-done" class="link-btn">Done</button>
+          </div>
+        </div>
+        <div id="piece-palette" class="piece-palette"></div>
+      </section>
+
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>Stockfish Lines</h2>
+          <button id="btn-test-host" class="link-btn">Test Native Host</button>
+        </div>
+        <div id="pv-list" class="pv-list">
+          <div class="empty-row">Click Scan Page, Scan Book, or move pieces on the board.</div>
+        </div>
+      </section>
+
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>Extracted PGN &amp; FEN</h2>
+          <div class="btn-group">
+            <button id="btn-copy-pgn" class="link-btn">Copy PGN</button>
+            <button id="btn-download-pgn" class="link-btn">.pgn</button>
+            <button id="btn-copy-fen" class="link-btn">Copy FEN</button>
+          </div>
+        </div>
+        <textarea id="pgn-output" rows="4" readonly></textarea>
+        <div class="fen-row">
+          <input id="fen-output" type="text" placeholder="Paste FEN and click Load" />
+          <button id="btn-load-fen" class="btn-inline">Load</button>
+        </div>
+      </section>
+
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>Engine &amp; Vision Config</h2>
+          <span id="engine-meta" class="mono-muted">com.gambitlens.stockfish</span>
+        </div>
+        <div class="config-grid">
+          <label>
+            <span>Stockfish Binary Path</span>
+            <input id="cfg-stockfish-path" type="text" />
+          </label>
+          <label>
+            <span>Depth</span>
+            <input id="cfg-depth" type="number" min="8" max="30" />
+          </label>
+        </div>
+        <label class="config-full">
+          <span>Gemini Vision API Key (optional, for accurate Book/PDF OCR)</span>
+          <input id="cfg-gemini-key" type="password" placeholder="Leave blank for offline local OCR" />
+        </label>
+      </section>
+
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>Local Saved Positions</h2>
+          <span id="saved-count" class="mono-muted">0 saved</span>
+        </div>
+        <div id="saved-list" class="saved-list"></div>
+      </section>
+    </main>
+
+    <script src="chess-engine.js"></script>
+    <script src="board-ocr.js"></script>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>
+</file>
+
+<file path="extension/sidepanel.js">
+// GambitLens — Interactive Side Panel Controller (Legal Moves, Board Editor, Book OCR & Native Stockfish UCI)
+const HOST_NAME = "com.gambitlens.stockfish";
+const DEFAULT_THREADS = 4;
+const DEFAULT_HASH = 256;
+const DEFAULT_MULTIPV = 3;
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
+
+function buildPieceSvg(pieceChar) {
+  const isWhite = pieceChar === pieceChar.toUpperCase();
+  const type = pieceChar.toUpperCase();
+  const fill = isWhite ? '#FFFFFF' : '#1E242E';
+  const stroke = isWhite ? '#1E242E' : '#0B0F17';
+  const detail = isWhite ? '#1E242E' : '#E2E8F0';
+
+  if (type === 'P') {
+    return (
+      '<svg viewBox="0 0 45 45" aria-hidden="true">' +
+      '<path d="M22.5 9c-2.21 0-4 1.79-4 4 0 .89.29 1.71.78 2.38C17.33 16.5 16 18.59 16 21c0 2.03.94 3.84 2.41 5.03-3 1.06-7.41 5.55-7.41 13.47h23c0-7.92-4.41-12.41-7.41-13.47 1.47-1.19 2.41-3 2.41-5.03 0-2.41-1.33-4.5-3.28-5.62.49-.67.78-1.49.78-2.38 0-2.21-1.79-4-4-4z" fill="' +
+      fill + '" stroke="' + stroke + '" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>' +
+      (!isWhite ? '<path d="M14.5 36.5h16" stroke="' + detail + '" stroke-width="1.2" stroke-linecap="round" opacity="0.55"/>' : '') +
+      '</svg>'
+    );
+  }
+  if (type === 'R') {
+    return (
+      '<svg viewBox="0 0 45 45" aria-hidden="true">' +
+      '<g fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M9 39h27v-3H9v3zM12 36v-4h21v4H12zM11 14V9h4v2h5V9h5v2h5V9h4v5"/>' +
+      '<path d="M34 14l-3 3H14l-3-3"/><path d="M31 17v12.5H14V17"/><path d="M31 29.5l1.5 2.5h-20l1.5-2.5"/>' +
+      '</g><g stroke="' + detail + '" stroke-width="1.2" stroke-linecap="round" opacity="' + (isWhite ? '0.65' : '0.5') + '">' +
+      '<path d="M14 17h17M14 29.5h17M12.5 32h20"/></g></svg>'
+    );
+  }
+  if (type === 'N') {
+    return (
+      '<svg viewBox="0 0 45 45" aria-hidden="true">' +
+      '<g fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M22 10c10.5 1 16.5 8 16 29H15c0-9 10-6.5 8-21"/>' +
+      '<path d="M24 18c.38 2.91-5.55 7.37-8 9-3 2-2.82 4.34-5 4-1.042-.94 1.41-3.04 0-3-1 0 .19 1.23-1 2-1 0-4.003 1-4-4 0-2 6-12 6-12s1.89-1.9 2-3.5c-.73-.994-.5-2-.5-3 1-1 3 2.5 3 2.5h2s.78-1.992 2.5-3c1 0 1 3 1 3"/>' +
+      '</g><circle cx="15" cy="15.5" r="1.2" fill="' + detail + '"/>' +
+      '<path d="M24.55 10.4l-.45 1.45.5.15c3.15 1 5.65 2.49 7.9 6.75S35.75 29.06 35.25 39" fill="none" stroke="' +
+      detail + '" stroke-width="1.15" opacity="' + (isWhite ? '0.45' : '0.55') + '"/></svg>'
+    );
+  }
+  if (type === 'B') {
+    return (
+      '<svg viewBox="0 0 45 45" aria-hidden="true">' +
+      '<g fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M9 36c3.39-.97 10.11.43 13.5-2 3.39 2.43 10.11 1.03 13.5 2 0 0 1.65.54 3 2-.68.97-1.65.99-3 .5-3.39-.97-10.11.46-13.5-1-3.39 1.46-10.11.03-13.5 1-1.354.49-2.323.47-3-.5 1.354-1.94 3-2 3-2z"/>' +
+      '<path d="M15 32c2.5 2.5 12.5 2.5 15 0 .5-1.5 0-2 0-2 0-2.5-2.5-4-2.5-4 5.5-1.5 6-11.5-5-15.5-11 4-10.5 14-5 15.5 0 0-2.5 1.5-2.5 4 0 0-.5.5 0 2z"/>' +
+      '<circle cx="22.5" cy="8" r="2.5"/></g>' +
+      '<path d="M17.5 26h10M15 30h15m-7.5-14.5v5M20 18h5" fill="none" stroke="' +
+      detail + '" stroke-width="1.4" stroke-linecap="round" opacity="' + (isWhite ? '0.85' : '0.65') + '"/></svg>'
+    );
+  }
+  if (type === 'Q') {
+    return (
+      '<svg viewBox="0 0 45 45" aria-hidden="true">' +
+      '<g fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' +
+      '<circle cx="6" cy="12" r="2.2"/><circle cx="14" cy="9" r="2.2"/><circle cx="22.5" cy="8" r="2.2"/>' +
+      '<circle cx="31" cy="9" r="2.2"/><circle cx="39" cy="12" r="2.2"/>' +
+      '<path d="M9 26c8.5-1.5 21-1.5 27 0l2.5-12.5L31 25l-.3-14.1-5.2 13.6-3-14.5-3 14.5-5.2-13.6L14 25 6.5 13.5 9 26z"/>' +
+      '<path d="M9 26c0 2 1.5 2 2.5 4 1 1.5 1 1 .5 3.5-1.5 1-1.5 2.5-1.5 2.5-1.5 1.5.5 2.5.5 2.5 6.5 1 16.5 1 23 0 0 0 1.5-1 0-2.5 0 0 .5-1.5-1-2.5-.5-2.5-.5-2 .5-3.5 1-2 2.5-2 2.5-4-8.5-1.5-18.5-1.5-27 0z"/>' +
+      '</g><path d="M11.5 30c3.5-1 18.5-1 22 0M12 33.5c6-1 15-1 21 0" fill="none" stroke="' +
+      detail + '" stroke-width="1.25" stroke-linecap="round" opacity="' + (isWhite ? '0.7' : '0.55') + '"/></svg>'
+    );
+  }
+  return (
+    '<svg viewBox="0 0 45 45" aria-hidden="true">' +
+    '<g fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M22.5 11.63V6M20 8h5" fill="none"/>' +
+    '<path d="M22.5 25s4.5-7.5 3-10.5c0 0-1-2.5-3-2.5s-3 2.5-3 2.5c-1.5 3 3 10.5 3 10.5"/>' +
+    '<path d="M11.5 37c5.5 3.5 15.5 3.5 21 0v-7s9-4.5 6-10.5c-4-6.5-13.5-3.5-16 4V27v-3.5c-3.5-7.5-13-10.5-16-4-3 6 5 10 5 10V37z"/>' +
+    '</g><path d="M11.5 30c5.5-3 15.5-3 21 0m-21 3.5c5.5-3 15.5-3 21 0m-21 3.5c5.5-3 15.5-3 21 0" fill="none" stroke="' +
+    detail + '" stroke-width="1.25" stroke-linecap="round" opacity="' + (isWhite ? '0.75' : '0.55') + '"/></svg>'
+  );
+}
+
+let game = new window.GambitChess(START_FEN);
+let rootFen = START_FEN;
+let moveHistory = [];
+let plyIndex = 0;
+let scanMeta = { title: 'GambitLens', site: 'Chrome Side Panel', fromStartPos: true };
+
+let orientation = 'w';
+let analyzing = false;
+let selectedSquare = null;
+let dragFrom = null;
+let pendingPromotion = null;
+let editMode = false;
+let palettePiece = 'Q';
+
+let activeStockfishPath = "/home/kdrai/.local/bin/stockfish/stockfish-linux-x86-64-universal";
+let activeDepth = 18;
+let activeGeminiKey = '';
+const pvMap = new Map();
+
+const boardGridEl = document.getElementById('board-grid');
+const boardArrowsEl = document.getElementById('board-arrows');
+const promoPickerEl = document.getElementById('promo-picker');
+const turnBadgeEl = document.getElementById('turn-badge');
+const btnNavStart = document.getElementById('btn-nav-start');
+const btnNavPrev = document.getElementById('btn-nav-prev');
+const btnNavNext = document.getElementById('btn-nav-next');
+const btnNavEnd = document.getElementById('btn-nav-end');
+const btnEdit = document.getElementById('btn-edit');
+const editorPanelEl = document.getElementById('editor-panel');
+const piecePaletteEl = document.getElementById('piece-palette');
+const btnTurnToggle = document.getElementById('btn-turn-toggle');
+const pgnOut = document.getElementById('pgn-output');
+const fenOut = document.getElementById('fen-output');
+const pvList = document.getElementById('pv-list');
+const statusSubtitle = document.getElementById('status-subtitle');
+const evalWhite = document.getElementById('eval-white');
+const evalLabel = document.getElementById('eval-label');
+const savedList = document.getElementById('saved-list');
+const savedCount = document.getElementById('saved-count');
+const cfgPathInput = document.getElementById('cfg-stockfish-path');
+const cfgDepthInput = document.getElementById('cfg-depth');
+const cfgGeminiInput = document.getElementById('cfg-gemini-key');
+
+function currentFen() {
+  return game.fen();
+}
+
+function rebuildPgn() {
+  const today = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
+  const headers = [
+    '[Event "' + String(scanMeta.title || 'GambitLens').replace(/"/g, "'") + '"]',
+    '[Site "' + String(scanMeta.site || 'Chrome Side Panel').replace(/"/g, "'") + '"]',
+    '[Date "' + today + '"]',
+    '[White "White"]',
+    '[Black "Black"]',
+    '[Result "*"]',
+  ];
+
+  const isStdRoot = rootFen.split(' ')[0] === START_FEN.split(' ')[0] && rootFen.split(' ')[1] === 'w';
+  if (!isStdRoot) {
+    headers.push('[SetUp "1"]');
+    headers.push('[FEN "' + rootFen + '"]');
+  }
+
+  const activeMoves = moveHistory.slice(0, plyIndex);
+  if (activeMoves.length === 0) {
+    return headers.join('\n') + '\n\n*';
+  }
+
+  const startTurn = rootFen.split(' ')[1] === 'b' ? 'b' : 'w';
+  const startMoveNum = Math.max(1, Number(rootFen.split(' ')[5]) || 1);
+  const tokens = [];
+  let moveNum = startMoveNum;
+  let turn = startTurn;
+
+  for (let i = 0; i < activeMoves.length; i++) {
+    if (turn === 'w') {
+      tokens.push(moveNum + '. ' + activeMoves[i].san);
+      turn = 'b';
+    } else {
+      if (i === 0) {
+        tokens.push(moveNum + '... ' + activeMoves[i].san);
+      } else {
+        tokens.push(activeMoves[i].san);
+      }
+      turn = 'w';
+      moveNum++;
+    }
+  }
+  return headers.join('\n') + '\n\n' + tokens.join(' ') + ' *';
+}
+
+function squareCenter(square) {
+  if (!/^[a-h][1-8]$/.test(square)) return null;
+  const fileIdx = square.charCodeAt(0) - 97;
+  const rankIdx = 8 - Number(square[1]);
+  const col = orientation === 'w' ? fileIdx : 7 - fileIdx;
+  const row = orientation === 'w' ? rankIdx : 7 - rankIdx;
+  return { x: col * 100 + 50, y: row * 100 + 50 };
+}
+
+function renderBoardArrows() {
+  if (editMode) {
+    boardArrowsEl.innerHTML = '';
+    return;
+  }
+  const sorted = Array.from(pvMap.values()).sort((a, b) => a.multipv - b.multipv);
+  const arrows = sorted
+    .slice(0, DEFAULT_MULTIPV)
+    .map((line, index) => {
+      const firstMove = (line.pv || '').split(' ')[0] || '';
+      if (firstMove.length < 4) return null;
+      return {
+        from: firstMove.slice(0, 2),
+        to: firstMove.slice(2, 4),
+        primary: index === 0,
+      };
+    })
+    .filter(Boolean);
+
+  if (arrows.length === 0) {
+    boardArrowsEl.innerHTML = '';
+    return;
+  }
+
+  let svgMarkup =
+    '<defs>' +
+    '<marker id="arrow-head-primary" markerWidth="4.2" markerHeight="4.2" refX="2.7" refY="2.1" orient="auto">' +
+    '<polygon points="0 0, 4.2 2.1, 0 4.2" fill="#1E40AF" fill-opacity="0.82"/>' +
+    '</marker>' +
+    '<marker id="arrow-head-secondary" markerWidth="4.2" markerHeight="4.2" refX="2.7" refY="2.1" orient="auto">' +
+    '<polygon points="0 0, 4.2 2.1, 0 4.2" fill="#0F766E" fill-opacity="0.48"/>' +
+    '</marker>' +
+    '</defs>';
+
+  for (const arrow of arrows) {
+    const p1 = squareCenter(arrow.from);
+    const p2 = squareCenter(arrow.to);
+    if (!p1 || !p2) continue;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const shorten = 22;
+    const x2 = p2.x - (dx / len) * shorten;
+    const y2 = p2.y - (dy / len) * shorten;
+    svgMarkup +=
+      '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + x2 + '" y2="' + y2 +
+      '" stroke="' + (arrow.primary ? '#1E40AF' : '#0F766E') +
+      '" stroke-opacity="' + (arrow.primary ? '0.82' : '0.45') +
+      '" stroke-width="' + (arrow.primary ? '15' : '11') +
+      '" stroke-linecap="round" marker-end="url(#' +
+      (arrow.primary ? 'arrow-head-primary' : 'arrow-head-secondary') + ')"/>';
+  }
+  boardArrowsEl.innerHTML = svgMarkup;
+}
+
+function updateTurnAndNav() {
+  const legalCount = game.legalMoves().length;
+  const inCheck = game.inCheck();
+  if (editMode) {
+    turnBadgeEl.textContent = 'Editing · ' + (game.turn === 'w' ? 'White' : 'Black') + ' to move';
+  } else if (legalCount === 0) {
+    turnBadgeEl.textContent = inCheck
+      ? 'Checkmate · ' + (game.turn === 'w' ? 'Black' : 'White') + ' wins'
+      : 'Stalemate';
+  } else {
+    turnBadgeEl.textContent =
+      (game.turn === 'w' ? 'White to move' : 'Black to move') + (inCheck ? ' · Check' : '');
+  }
+
+  btnTurnToggle.textContent = 'Turn: ' + (game.turn === 'w' ? 'White' : 'Black');
+  btnNavStart.disabled = plyIndex <= 0;
+  btnNavPrev.disabled = plyIndex <= 0;
+  btnNavNext.disabled = plyIndex >= moveHistory.length;
+  btnNavEnd.disabled = plyIndex >= moveHistory.length;
+}
+
+function showPromotionPicker(fromSq, toSq) {
+  pendingPromotion = { fromSq, toSq };
+  const isWhite = game.turn === 'w';
+  const choices = ['q', 'r', 'b', 'n'];
+  promoPickerEl.innerHTML = '';
+  for (const pr of choices) {
+    const btn = document.createElement('button');
+    btn.className = 'promo-btn';
+    btn.title = 'Promote to ' + pr.toUpperCase();
+    btn.innerHTML = buildPieceSvg(isWhite ? pr.toUpperCase() : pr);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const pending = pendingPromotion;
+      pendingPromotion = null;
+      promoPickerEl.classList.add('hidden');
+      if (pending) executeMove(pending.fromSq, pending.toSq, pr);
+    });
+    promoPickerEl.appendChild(btn);
+  }
+  promoPickerEl.classList.remove('hidden');
+}
+
+function executeMove(fromSq, toSq, promotion) {
+  const result = game.move(fromSq, toSq, promotion);
+  if (!result) return false;
+
+  if (plyIndex < moveHistory.length) {
+    moveHistory = moveHistory.slice(0, plyIndex);
+  }
+  moveHistory.push({
+    from: result.from,
+    to: result.to,
+    uci: result.uci,
+    san: result.san,
+    fen: result.fen,
+  });
+  plyIndex = moveHistory.length;
+  selectedSquare = null;
+  dragFrom = null;
+  renderBoard();
+  startAnalysis();
+  return true;
+}
+
+function tryUserMove(fromSq, toSq) {
+  const legal = game.legalMoves(fromSq).filter((m) => m.to === toSq);
+  if (legal.length === 0) return false;
+  if (legal.some((m) => m.promotion)) {
+    showPromotionPicker(fromSq, toSq);
+    return true;
+  }
+  return executeMove(fromSq, toSq);
+}
+
+function handleSquareClick(sq) {
+  if (editMode) {
+    const r = RANKS.indexOf(sq[1]);
+    const c = FILES.indexOf(sq[0]);
+    if (r < 0 || c < 0) return;
+    game.grid[r][c] = palettePiece ? (game.grid[r][c] === palettePiece ? null : palettePiece) : null;
+    rootFen = game.fen();
+    moveHistory = [];
+    plyIndex = 0;
+    pvMap.clear();
+    renderBoard();
+    return;
+  }
+
+  const pieceInfo = game.get(sq);
+  if (selectedSquare && game.legalMoves(selectedSquare).some((m) => m.to === sq)) {
+    tryUserMove(selectedSquare, sq);
+    return;
+  }
+  if (selectedSquare === sq) {
+    selectedSquare = null;
+    renderBoard();
+    return;
+  }
+  if (pieceInfo && pieceInfo.color === game.turn) {
+    selectedSquare = sq;
+  } else {
+    selectedSquare = null;
+  }
+  renderBoard();
+}
+
+function renderBoard() {
+  const rows = orientation === 'w' ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
+  const cols = orientation === 'w' ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
+
+  const lastMove = plyIndex > 0 ? moveHistory[plyIndex - 1] : null;
+  const activeOrigin = !editMode ? (dragFrom || selectedSquare) : null;
+  const legalTargets = new Set(
+    activeOrigin ? game.legalMoves(activeOrigin).map((m) => m.to) : []
+  );
+  const checkedSq = !editMode ? game.checkedKingSquare() : null;
+
+  boardGridEl.innerHTML = '';
+  rows.forEach((r, visualRow) => {
+    cols.forEach((c, visualCol) => {
+      const sqName = FILES[c] + RANKS[r];
+      const sq = document.createElement('div');
+      const isLast = lastMove && (lastMove.from === sqName || lastMove.to === sqName);
+      const isSelected = !editMode && selectedSquare === sqName;
+
+      sq.className =
+        'sq ' +
+        ((r + c) % 2 === 0 ? 'light' : 'dark') +
+        (isLast ? ' last-move' : '') +
+        (isSelected ? ' selected' : '');
+
+      sq.addEventListener('click', () => handleSquareClick(sqName));
+      sq.addEventListener('dragover', (e) => {
+        if (!editMode) e.preventDefault();
+      });
+      sq.addEventListener('drop', (e) => {
+        e.preventDefault();
+        if (editMode) return;
+        const src = e.dataTransfer.getData('text/plain') || dragFrom;
+        dragFrom = null;
+        if (src && src !== sqName) {
+          tryUserMove(src, sqName);
+        }
+      });
+
+      if (checkedSq === sqName) {
+        const chk = document.createElement('div');
+        chk.className = 'sq-check';
+        sq.appendChild(chk);
+      }
+
+      if (visualCol === 0) {
+        const rankLabel = document.createElement('span');
+        rankLabel.className = 'coord-rank';
+        rankLabel.textContent = RANKS[r];
+        sq.appendChild(rankLabel);
+      }
+      if (visualRow === 7) {
+        const fileLabel = document.createElement('span');
+        fileLabel.className = 'coord-file';
+        fileLabel.textContent = FILES[c];
+        sq.appendChild(fileLabel);
+      }
+
+      const piece = game.grid[r][c];
+      if (piece && /^[KQRBNPkqrbnp]$/.test(piece)) {
+        const wrap = document.createElement('div');
+        const pieceColor = piece === piece.toUpperCase() ? 'w' : 'b';
+        const canDrag = !editMode && pieceColor === game.turn;
+        wrap.className = 'piece-wrap' + (canDrag ? ' draggable' : '');
+        wrap.innerHTML = buildPieceSvg(piece);
+        if (canDrag) {
+          wrap.draggable = true;
+          wrap.addEventListener('dragstart', (e) => {
+            dragFrom = sqName;
+            selectedSquare = sqName;
+            e.dataTransfer.setData('text/plain', sqName);
+          });
+          wrap.addEventListener('dragend', () => {
+            dragFrom = null;
+          });
+        }
+        sq.appendChild(wrap);
+      }
+
+      if (legalTargets.has(sqName)) {
+        const hint = document.createElement('span');
+        hint.className = piece ? 'legal-capture' : 'legal-dot';
+        sq.appendChild(hint);
+      }
+
+      boardGridEl.appendChild(sq);
+    });
+  });
+
+  fenOut.value = currentFen();
+  pgnOut.value = rebuildPgn();
+  updateTurnAndNav();
+  renderBoardArrows();
+}
+
+function jumpToPly(targetPly) {
+  const clamped = Math.max(0, Math.min(moveHistory.length, targetPly));
+  plyIndex = clamped;
+  selectedSquare = null;
+  const targetFen = clamped === 0 ? rootFen : moveHistory[clamped - 1].fen;
+  game.load(targetFen);
+  renderBoard();
+  if (analyzing) startAnalysis();
+}
+
+function buildEditorPalette() {
+  const items = [
+    'K', 'Q', 'R', 'B', 'N', 'P', null,
+    'k', 'q', 'r', 'b', 'n', 'p',
+  ];
+  piecePaletteEl.innerHTML = '';
+  for (const code of items) {
+    const btn = document.createElement('button');
+    btn.className = 'pal-btn' + (palettePiece === code ? ' selected' : '');
+    btn.title = code ? code : 'Erase square';
+    if (code) {
+      btn.innerHTML = buildPieceSvg(code);
+    } else {
+      btn.textContent = '✕';
+    }
+    btn.addEventListener('click', () => {
+      palettePiece = code;
+      buildEditorPalette();
+    });
+    piecePaletteEl.appendChild(btn);
+  }
+}
+
+function setEditMode(active) {
+  editMode = active;
+  selectedSquare = null;
+  btnEdit.classList.toggle('active', active);
+  editorPanelEl.classList.toggle('hidden', !active);
+  if (active) {
+    buildEditorPalette();
+    stopAnalysis();
+    statusSubtitle.textContent = 'Board Editor · Tap squares to place or remove pieces';
+  }
+  renderBoard();
+}
+
+function startAnalysis() {
+  if (!game.findKing('w') || !game.findKing('b')) {
+    statusSubtitle.textContent = 'Need both White and Black kings to analyze';
+    return;
+  }
+  analyzing = true;
+  pvMap.clear();
+  renderBoardArrows();
+  statusSubtitle.textContent = 'Native Stockfish · Searching depth ' + activeDepth;
+  chrome.runtime.sendMessage(
+    {
+      type: 'ANALYZE_POSITION',
+      hostName: HOST_NAME,
+      stockfishPath: activeStockfishPath,
+      fen: currentFen(),
+      depth: activeDepth,
+      multiPv: DEFAULT_MULTIPV,
+      threads: DEFAULT_THREADS,
+      hashMb: DEFAULT_HASH,
+    },
+    (res) => {
+      if (chrome.runtime.lastError || (res && !res.ok)) {
+        const msg =
+          (res && res.error) ||
+          (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+          'Native host unavailable.';
+        statusSubtitle.textContent = 'Native Host offline · ' + msg;
+      }
+    }
+  );
+}
+
+function stopAnalysis() {
+  analyzing = false;
+  chrome.runtime.sendMessage({
+    type: 'SEND_UCI',
+    hostName: HOST_NAME,
+    stockfishPath: activeStockfishPath,
+    command: 'stop',
+  });
+  statusSubtitle.textContent = 'Native Stockfish · Paused';
+}
+
+function renderPvLines() {
+  const sorted = Array.from(pvMap.values()).sort((a, b) => a.multipv - b.multipv);
+  if (sorted.length === 0) return;
+  pvList.innerHTML = '';
+  for (const line of sorted) {
+    const row = document.createElement('div');
+    row.className = 'pv-row';
+    row.title = 'Click to play best move on board';
+    const score = document.createElement('span');
+    score.className = 'pv-score' + (line.isNegative ? ' neg' : '');
+    score.textContent = line.scoreText;
+    const moves = document.createElement('span');
+    moves.textContent = 'd' + line.depth + ' · ' + line.pv;
+    row.appendChild(score);
+    row.appendChild(moves);
+    row.addEventListener('click', () => {
+      const firstUci = (line.pv || '').split(' ')[0];
+      if (firstUci && firstUci.length >= 4 && !editMode) {
+        executeMove(firstUci.slice(0, 2), firstUci.slice(2, 4), firstUci[4]);
+      }
+    });
+    pvList.appendChild(row);
+  }
+  const top = sorted[0];
+  evalLabel.textContent = top.scoreText;
+  evalLabel.className = 'eval-label ' + (top.isNegative ? 'light-text' : 'dark-text');
+  evalWhite.style.height = top.whitePct + '%';
+  renderBoardArrows();
+}
+
+function applyScannedData(data) {
+  if (!data || !data.fen) return;
+
+  scanMeta = {
+    title: data.title || 'Webpage Scan',
+    site: data.site || 'Web',
+    fromStartPos: Boolean(data.fromStartPos),
+  };
+
+  let replayed = false;
+  if (Array.isArray(data.movesSan) && data.movesSan.length > 0 && data.fromStartPos) {
+    try {
+      const replayGame = new window.GambitChess(START_FEN);
+      const history = [];
+      let allOk = true;
+      for (const san of data.movesSan) {
+        const mv = replayGame.moveSan(san);
+        if (!mv) {
+          allOk = false;
+          break;
+        }
+        history.push({ from: mv.from, to: mv.to, uci: mv.uci, san: mv.san, fen: mv.fen });
+      }
+      if (allOk && history.length > 0) {
+        game = replayGame;
+        rootFen = START_FEN;
+        moveHistory = history;
+        plyIndex = history.length;
+        replayed = true;
+      }
+    } catch (_) {}
+  }
+
+  if (!replayed) {
+    try {
+      game.load(data.fen);
+    } catch (err) {
+      statusSubtitle.textContent = 'Invalid FEN scanned: ' + String(err);
+      return;
+    }
+    rootFen = game.fen();
+    moveHistory = [];
+    plyIndex = 0;
+  }
+
+  orientation = data.orientation || 'w';
+  selectedSquare = null;
+  statusSubtitle.textContent = (data.site || 'Web') + ' · ' + (data.detector || 'Scanned');
+  renderBoard();
+  if (game.findKing('w') && game.findKing('b')) {
+    startAnalysis();
+  }
+}
+
+function cropImageToDataUrl(dataUrl, rect) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const scaleX = rect.vw ? img.width / rect.vw : (rect.dpr || 1);
+      const scaleY = rect.vh ? img.height / rect.vh : (rect.dpr || 1);
+      const sx = Math.max(0, Math.round(rect.x * scaleX));
+      const sy = Math.max(0, Math.round(rect.y * scaleY));
+      const sw = Math.min(img.width - sx, Math.round(rect.width * scaleX));
+      const sh = Math.min(img.height - sy, Math.round(rect.height * scaleY));
+      if (sw < 16 || sh < 16) {
+        reject(new Error('Selected region is too small.'));
+        return;
+      }
+      const maxEdge = 1024;
+      const down = Math.min(1, maxEdge / Math.max(sw, sh));
+      const outW = Math.max(16, Math.round(sw * down));
+      const outH = Math.max(16, Math.round(sh * down));
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+      resolve(canvas.toDataURL('image/png'));
+    };
+    img.onerror = () => reject(new Error('Could not decode captured screenshot.'));
+    img.src = dataUrl;
+  });
+}
+
+function scanImageWithNativeHost(dataUrl) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(
+      {
+        type: 'SCAN_IMAGE_NATIVE',
+        hostName: HOST_NAME,
+        stockfishPath: activeStockfishPath,
+        dataUrl,
+      },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(res || { ok: false, error: 'No response from native scanner.' });
+      }
+    );
+  });
+}
+
+async function processCapturedRegion(payload) {
+  if (!payload || !payload.dataUrl || !payload.rect) return;
+  statusSubtitle.textContent = activeGeminiKey
+    ? 'Reading diagram with Gemini Vision...'
+    : 'Recognizing diagram with ONNX model...';
+
+  try {
+    const cropped = await cropImageToDataUrl(payload.dataUrl, payload.rect);
+    let ocrResult = null;
+    let detectedOrientation = 'w';
+    let detectorLabel = '';
+
+    if (activeGeminiKey) {
+      ocrResult = await window.GambitBoardOCR.recognizeDataUrlWithGemini(cropped, activeGeminiKey);
+      detectorLabel = ocrResult.mode;
+    } else {
+      const nativeRes = await scanImageWithNativeHost(cropped);
+      if (nativeRes && nativeRes.ok && nativeRes.result && nativeRes.result.fen) {
+        ocrResult = { fen: nativeRes.result.fen };
+        detectedOrientation = nativeRes.result.orientation || 'w';
+        const pct = Math.round((nativeRes.result.confidence || 0) * 100);
+        detectorLabel = nativeRes.result.detector + (pct > 0 ? ' · ' + pct + '% conf' : '');
+      } else {
+        ocrResult = await window.GambitBoardOCR.recognizeDataUrlLocal(cropped);
+        detectorLabel = ocrResult.mode + ' (verify with Edit)';
+      }
+    }
+
+    chrome.storage.local.remove(['gambitlens_last_crop']);
+    applyScannedData({
+      fen: ocrResult.fen,
+      movesSan: [],
+      fromStartPos: false,
+      orientation: detectedOrientation,
+      site: payload.site || 'Book / PDF',
+      title: payload.title || 'Diagram Scan',
+      detector: detectorLabel,
+    });
+  } catch (err) {
+    statusSubtitle.textContent = 'Book scan error: ' + String(err.message || err);
+  }
+}
+
+function loadSavedPositions() {
+  chrome.storage.local.get(['gambitlens_saved'], (res) => {
+    const items = Array.isArray(res.gambitlens_saved) ? res.gambitlens_saved : [];
+    savedCount.textContent = items.length + ' saved';
+    savedList.innerHTML = '';
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-row';
+      empty.textContent = 'No saved positions yet. Scan a board and click Save.';
+      savedList.appendChild(empty);
+      return;
+    }
+    for (const item of items) {
+      const card = document.createElement('div');
+      card.className = 'saved-item';
+      const label = document.createElement('span');
+      label.className = 'saved-title';
+      label.textContent = item.title;
+
+      const actions = document.createElement('div');
+      actions.className = 'btn-group';
+      const loadBtn = document.createElement('button');
+      loadBtn.className = 'link-btn';
+      loadBtn.textContent = 'Load';
+      loadBtn.addEventListener('click', () => {
+        applyScannedData({
+          fen: item.fen,
+          title: item.title,
+          site: 'Saved Library',
+          detector: 'Loaded',
+        });
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'link-btn danger';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', () => {
+        const next = items.filter((entry) => entry.id !== item.id);
+        chrome.storage.local.set({ gambitlens_saved: next }, loadSavedPositions);
+      });
+
+      actions.appendChild(loadBtn);
+      actions.appendChild(delBtn);
+      card.appendChild(label);
+      card.appendChild(actions);
+      savedList.appendChild(card);
+    }
+  });
+}
+
+function loadConfigAndLastScan() {
+  chrome.storage.local.get(['gambitlens_cfg', 'gambitlens_last_scan', 'gambitlens_last_crop'], (res) => {
+    if (res.gambitlens_cfg) {
+      if (res.gambitlens_cfg.stockfishPath) activeStockfishPath = res.gambitlens_cfg.stockfishPath;
+      if (res.gambitlens_cfg.depth) activeDepth = Number(res.gambitlens_cfg.depth) || activeDepth;
+      if (typeof res.gambitlens_cfg.geminiKey === 'string') activeGeminiKey = res.gambitlens_cfg.geminiKey;
+    }
+    cfgPathInput.value = activeStockfishPath;
+    cfgDepthInput.value = String(activeDepth);
+    cfgGeminiInput.value = activeGeminiKey;
+
+    if (res.gambitlens_last_crop && res.gambitlens_last_crop.dataUrl) {
+      const cropAge = Date.now() - (res.gambitlens_last_crop.capturedAt || 0);
+      if (cropAge < 60000) {
+        processCapturedRegion(res.gambitlens_last_crop);
+        return;
+      }
+    }
+
+    if (res.gambitlens_last_scan && res.gambitlens_last_scan.fen) {
+      const ageMs = Date.now() - (res.gambitlens_last_scan.scannedAt || 0);
+      if (ageMs < 60000) {
+        applyScannedData(res.gambitlens_last_scan);
+      }
+    }
+  });
+}
+
+function saveConfig() {
+  activeStockfishPath = cfgPathInput.value.trim() || activeStockfishPath;
+  activeDepth = Math.max(8, Math.min(30, Number(cfgDepthInput.value) || 18));
+  activeGeminiKey = cfgGeminiInput.value.trim();
+  chrome.storage.local.set({
+    gambitlens_cfg: {
+      stockfishPath: activeStockfishPath,
+      depth: activeDepth,
+      geminiKey: activeGeminiKey,
+    },
+  });
+}
+
+cfgPathInput.addEventListener('change', saveConfig);
+cfgDepthInput.addEventListener('change', saveConfig);
+cfgGeminiInput.addEventListener('change', saveConfig);
+
+document.getElementById('btn-scan').addEventListener('click', () => {
+  statusSubtitle.textContent = 'Scanning active tab...';
+  chrome.runtime.sendMessage({ type: 'TRIGGER_SCAN' }, (res) => {
+    if (chrome.runtime.lastError) {
+      statusSubtitle.textContent = 'Scan error: ' + chrome.runtime.lastError.message;
+      return;
+    }
+    if (!res || !res.ok) {
+      statusSubtitle.textContent = (res && res.error) || 'No chessboard detected on active tab.';
+    }
+  });
+});
+
+document.getElementById('btn-scan-region').addEventListener('click', () => {
+  saveConfig();
+  statusSubtitle.textContent = 'Drag a box around the chessboard diagram...';
+  chrome.runtime.sendMessage({ type: 'START_REGION_SCAN' }, (res) => {
+    if (chrome.runtime.lastError) {
+      statusSubtitle.textContent = 'Region scan error: ' + chrome.runtime.lastError.message;
+      return;
+    }
+    if (!res || !res.ok) {
+      statusSubtitle.textContent = (res && res.error) || 'Could not start region scan.';
+    }
+  });
+});
+
+btnNavStart.addEventListener('click', () => jumpToPly(0));
+btnNavPrev.addEventListener('click', () => jumpToPly(plyIndex - 1));
+btnNavNext.addEventListener('click', () => jumpToPly(plyIndex + 1));
+btnNavEnd.addEventListener('click', () => jumpToPly(moveHistory.length));
+
+btnEdit.addEventListener('click', () => setEditMode(!editMode));
+document.getElementById('btn-editor-done').addEventListener('click', () => {
+  setEditMode(false);
+  if (game.findKing('w') && game.findKing('b')) {
+    startAnalysis();
+  }
+});
+document.getElementById('btn-editor-start').addEventListener('click', () => {
+  game.load(START_FEN);
+  rootFen = START_FEN;
+  moveHistory = [];
+  plyIndex = 0;
+  renderBoard();
+});
+document.getElementById('btn-editor-clear').addEventListener('click', () => {
+  game.load('8/8/8/8/8/8/8/8 w - - 0 1');
+  rootFen = game.fen();
+  moveHistory = [];
+  plyIndex = 0;
+  renderBoard();
+});
+btnTurnToggle.addEventListener('click', () => {
+  game.turn = game.turn === 'w' ? 'b' : 'w';
+  game.epSquare = null;
+  rootFen = game.fen();
+  moveHistory = [];
+  plyIndex = 0;
+  renderBoard();
+});
+
+document.getElementById('btn-test-host').addEventListener('click', () => {
+  saveConfig();
+  statusSubtitle.textContent = 'Testing native host ' + HOST_NAME + '...';
+  chrome.runtime.sendMessage({
+    type: 'PING_NATIVE',
+    hostName: HOST_NAME,
+    stockfishPath: activeStockfishPath,
+  });
+});
+
+document.getElementById('btn-analyze').addEventListener('click', () => {
+  saveConfig();
+  if (editMode) setEditMode(false);
+  startAnalysis();
+});
+document.getElementById('btn-stop').addEventListener('click', stopAnalysis);
+document.getElementById('btn-flip').addEventListener('click', () => {
+  orientation = orientation === 'w' ? 'b' : 'w';
+  renderBoard();
+});
+document.getElementById('btn-copy-pgn').addEventListener('click', () => {
+  navigator.clipboard.writeText(rebuildPgn()).then(() => {
+    statusSubtitle.textContent = 'Copied PGN to clipboard';
+  });
+});
+document.getElementById('btn-download-pgn').addEventListener('click', () => {
+  const blob = new Blob([rebuildPgn()], { type: 'application/x-chess-pgn' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'gambitlens-scan.pgn';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+document.getElementById('btn-copy-fen').addEventListener('click', () => {
+  navigator.clipboard.writeText(currentFen()).then(() => {
+    statusSubtitle.textContent = 'Copied FEN to clipboard';
+  });
+});
+document.getElementById('btn-load-fen').addEventListener('click', () => {
+  const candidate = fenOut.value.trim();
+  try {
+    const test = new window.GambitChess(candidate);
+    applyScannedData({
+      fen: test.fen(),
+      movesSan: [],
+      fromStartPos: false,
+      site: 'Manual FEN',
+      title: 'Manual Position',
+      detector: 'FEN Loaded',
+    });
+  } catch (err) {
+    statusSubtitle.textContent = 'Invalid FEN: ' + String(err.message || err);
+  }
+});
+document.getElementById('btn-save').addEventListener('click', () => {
+  chrome.storage.local.get(['gambitlens_saved'], (res) => {
+    const items = Array.isArray(res.gambitlens_saved) ? res.gambitlens_saved : [];
+    items.unshift({
+      id: String(Date.now()),
+      title: 'Position · ' + new Date().toLocaleTimeString(),
+      fen: currentFen(),
+      pgn: rebuildPgn(),
+    });
+    chrome.storage.local.set({ gambitlens_saved: items.slice(0, 50) }, loadSavedPositions);
+  });
+});
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg || !msg.type) return;
+  if (msg.type === 'SCANNED_POSITION' && msg.payload) {
+    applyScannedData(msg.payload);
+  } else if (msg.type === 'REGION_CAPTURED' && msg.payload) {
+    processCapturedRegion(msg.payload);
+  } else if (msg.type === 'REGION_CANCELLED') {
+    statusSubtitle.textContent = 'Diagram selection cancelled';
+  } else if (msg.type === 'COMMAND_TOGGLE_ENGINE') {
+    if (analyzing) stopAnalysis(); else startAnalysis();
+  } else if (msg.type === 'COMMAND_FLIP_BOARD') {
+    orientation = orientation === 'w' ? 'b' : 'w';
+    renderBoard();
+  } else if (msg.type === 'NATIVE_STATUS') {
+    if (msg.connected) {
+      statusSubtitle.textContent =
+        'Native Stockfish connected' + (msg.binaryPath ? ' · ' + msg.binaryPath : '');
+    } else {
+      const reason = msg.error || 'Run native-host/install_macos_linux.sh with your Extension ID';
+      statusSubtitle.textContent = 'Native Host offline · ' + reason;
+      pvList.innerHTML =
+        '<div class="empty-row">Native host error: ' +
+        reason +
+        '. Run <code>bash native-host/install_macos_linux.sh ' +
+        chrome.runtime.id +
+        '</code> and verify Stockfish is installed.</div>';
+    }
+  } else if (msg.type === 'STOCKFISH_LINE' && typeof msg.line === 'string') {
+    const line = msg.line;
+    if (line.startsWith('info ') && line.includes(' pv ')) {
+      const depth = Number((line.match(/\bdepth\s+(\d+)/) || [])[1] || 0);
+      const multipv = Number((line.match(/\bmultipv\s+(\d+)/) || [])[1] || 1);
+      const cp = (line.match(/\bscore\s+cp\s+(-?\d+)/) || [])[1];
+      const mate = (line.match(/\bscore\s+mate\s+(-?\d+)/) || [])[1];
+      const pv = (line.match(/\bpv\s+(.+)$/) || [])[1] || '';
+      const side = currentFen().split(' ')[1] === 'b' ? -1 : 1;
+      let scoreText = '0.00';
+      let whitePct = 50;
+      let isNegative = false;
+      if (mate) {
+        const mVal = Number(mate) * side;
+        isNegative = mVal < 0;
+        scoreText = mVal > 0 ? 'M' + mVal : '-M' + Math.abs(mVal);
+        whitePct = mVal > 0 ? 96 : 4;
+      } else if (cp) {
+        const cpVal = Number(cp) * side;
+        isNegative = cpVal < 0;
+        scoreText = (cpVal >= 0 ? '+' : '') + (cpVal / 100).toFixed(2);
+        const clamped = Math.max(-1000, Math.min(1000, cpVal));
+        whitePct = Math.max(4, Math.min(96, 50 + 50 * (2 / (1 + Math.exp(-0.004 * clamped)) - 1)));
+      }
+      pvMap.set(multipv, {
+        multipv,
+        depth,
+        scoreText,
+        whitePct,
+        isNegative,
+        pv: pv.split(' ').slice(0, 6).join(' '),
+      });
+      renderPvLines();
+    }
+  }
+});
+
+renderBoard();
+loadConfigAndLastScan();
+loadSavedPositions();
+</file>
+
+<file path="native-host/install_macos_linux.sh">
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOST_NAME="com.gambitlens.stockfish"
+EXT_ID="${1:-nidhipagdiggibmkhcadgfhjgmccklci}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+EXT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -f "$EXT_ROOT/extension/manifest.json" && ! -f "$EXT_ROOT/manifest.json" ]]; then
+  EXT_ROOT="$EXT_ROOT/extension"
+fi
+BRIDGE_PATH="$SCRIPT_DIR/stockfish_host.py"
+
+if [[ "$EXT_ID" == "abcdefghijklmnopqrstuvwxyzabcdef" || "$EXT_ID" == "REPLACE_WITH_YOUR_EXTENSION_ID" ]]; then
+  echo "Warning: Using placeholder Extension ID ($EXT_ID)."
+  echo "Pass your real 32-char ID from chrome://extensions as an argument:"
+  echo "  bash native-host/install_macos_linux.sh <YOUR_EXTENSION_ID>"
+fi
+
+# Ensure readable permissions for Linux Chrome sandboxed renderer & executable host script
+chmod 755 "$EXT_ROOT" "$SCRIPT_DIR" "$BRIDGE_PATH"
+if [[ -d "$EXT_ROOT/icons" ]]; then
+  chmod 755 "$EXT_ROOT/icons"
+  chmod 644 "$EXT_ROOT/icons/"*.png 2>/dev/null || true
+fi
+chmod 644 "$EXT_ROOT/"*.json "$EXT_ROOT/"*.html "$EXT_ROOT/"*.css "$EXT_ROOT/"*.js 2>/dev/null || true
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  TARGET_DIRS=(
+    "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+    "$HOME/Library/Application Support/Chromium/NativeMessagingHosts"
+    "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+  )
+else
+  TARGET_DIRS=(
+    "$HOME/.config/google-chrome/NativeMessagingHosts"
+    "$HOME/.config/google-chrome-beta/NativeMessagingHosts"
+    "$HOME/.config/chromium/NativeMessagingHosts"
+    "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+    "$HOME/.config/vivaldi/NativeMessagingHosts"
+    "$HOME/.config/microsoft-edge/NativeMessagingHosts"
+    "$HOME/snap/chromium/common/chromium/NativeMessagingHosts"
+  )
+fi
+
+for DIR in "${TARGET_DIRS[@]}"; do
+  mkdir -p "$DIR"
+  cat > "$DIR/$HOST_NAME.json" <<EOF
+{
+  "name": "$HOST_NAME",
+  "description": "GambitLens Native Stockfish UCI Bridge",
+  "path": "$BRIDGE_PATH",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://$EXT_ID/"
+  ]
+}
+EOF
+  chmod 644 "$DIR/$HOST_NAME.json"
+  echo "Registered native host: $DIR/$HOST_NAME.json"
+done
+
+STOCKFISH_BIN="$(command -v stockfish || true)"
+if [[ -z "$STOCKFISH_BIN" ]]; then
+  for CAND in /usr/games/stockfish /usr/bin/stockfish /usr/local/bin/stockfish /opt/homebrew/bin/stockfish "$HOME/.local/bin/stockfish" "$HOME/.local/bin/stockfish/"stockfish*; do
+    if [[ -f "$CAND" && -x "$CAND" && "$CAND" != *.py && "$CAND" != *.sh && "$CAND" != *.json ]]; then
+      STOCKFISH_BIN="$CAND"
+      break
+    fi
+  done
+fi
+
+if [[ -f "$SCRIPT_DIR/requirements.txt" ]]; then
+  if [[ ! -x "$SCRIPT_DIR/.venv/bin/python3" ]]; then
+    if command -v uv >/dev/null 2>&1; then
+      uv venv "$SCRIPT_DIR/.venv"
+      uv pip install --python "$SCRIPT_DIR/.venv/bin/python3" -r "$SCRIPT_DIR/requirements.txt"
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -m venv "$SCRIPT_DIR/.venv"
+      "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" || true
+    fi
+  fi
+fi
+
+if [[ -n "$STOCKFISH_BIN" ]]; then
+  echo "Found Stockfish binary: $STOCKFISH_BIN"
+else
+  echo "Note: Stockfish binary not found yet. Install with: sudo apt install stockfish (Ubuntu/Debian) or sudo pacman -S stockfish (Arch)."
+fi
+
+echo "Done! Reload GambitLens in chrome://extensions and open the Side Panel."
+</file>
+
+<file path="native-host/stockfish_host.py">
+#!/usr/bin/env python3
+"""
+GambitLens Native Messaging <-> Local Stockfish UCI Bridge (Python 3.6+ compatible)
+Reads 4-byte little-endian length-prefixed JSON messages from Chrome stdin,
+forwards UCI commands to the local Stockfish binary, and streams stdout lines back.
+"""
+
+import base64
+import io
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+
+VENV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".venv")
+VENV_PY = os.path.join(VENV_DIR, "bin", "python3")
+if (
+    os.path.isfile(VENV_PY)
+    and os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR)
+    and os.environ.get("GAMBITLENS_IN_VENV") != "1"
+):
+    os.environ["GAMBITLENS_IN_VENV"] = "1"
+    os.execv(VENV_PY, [VENV_PY] + sys.argv)
+
+DEFAULT_STOCKFISH_PATH = "/home/kdrai/.local/bin/stockfish/stockfish-linux-x86-64-universal"
+write_lock = threading.Lock()
+
+
+def send_message(payload):
+    encoded = json.dumps(payload).encode("utf-8")
+    header = struct.pack("<I", len(encoded))
+    with write_lock:
+        sys.stdout.buffer.write(header)
+        sys.stdout.buffer.write(encoded)
+        sys.stdout.buffer.flush()
+
+
+def read_message():
+    raw_len = sys.stdin.buffer.read(4)
+    if len(raw_len) < 4:
+        return None
+    msg_len = struct.unpack("<I", raw_len)[0]
+    raw_body = sys.stdin.buffer.read(msg_len)
+    if not raw_body:
+        return None
+    return json.loads(raw_body.decode("utf-8"))
+
+
+def resolve_binary(override_path=None):
+    candidates = [
+        override_path,
+        os.environ.get("STOCKFISH_PATH"),
+        DEFAULT_STOCKFISH_PATH,
+        shutil.which("stockfish"),
+        "/usr/games/stockfish",
+        "/usr/bin/stockfish",
+        "/usr/local/bin/stockfish",
+        "/opt/homebrew/bin/stockfish",
+        os.path.expanduser("~/.local/bin/stockfish"),
+        "/snap/bin/stockfish",
+    ]
+    checked = []
+    for path in candidates:
+        if not path:
+            continue
+        expanded = os.path.expanduser(str(path))
+        if expanded in checked:
+            continue
+        checked.append(expanded)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded, checked
+        if os.path.isdir(expanded):
+            try:
+                for entry in sorted(os.listdir(expanded)):
+                    if entry.endswith((".py", ".sh", ".bat", ".json", ".txt", ".md")):
+                        continue
+                    sub = os.path.join(expanded, entry)
+                    if "stockfish" in entry.lower() and os.path.isfile(sub) and os.access(sub, os.X_OK):
+                        return sub, checked
+            except OSError:
+                pass
+    return None, checked
+
+
+def infer_castling_from_placement(placement):
+    rows = placement.split("/")
+    if len(rows) != 8:
+        return "-"
+    grid = []
+    for row in rows:
+        expanded = []
+        for ch in row:
+            if ch.isdigit():
+                expanded.extend(["."] * int(ch))
+            else:
+                expanded.append(ch)
+        if len(expanded) != 8:
+            return "-"
+        grid.append(expanded)
+    rights = ""
+    if grid[7][4] == "K" and grid[7][7] == "R":
+        rights += "K"
+    if grid[7][4] == "K" and grid[7][0] == "R":
+        rights += "Q"
+    if grid[0][4] == "k" and grid[0][7] == "r":
+        rights += "k"
+    if grid[0][4] == "k" and grid[0][0] == "r":
+        rights += "q"
+    return rights or "-"
+
+
+def handle_scan_image(data_url, request_id=None):
+    try:
+        from PIL import Image
+        from chessimg2pos import predict_fen
+    except ImportError as exc:
+        send_message(
+            {
+                "scanError": {
+                    "requestId": request_id,
+                    "error": "chessimg2pos not installed in native host: " + str(exc),
+                }
+            }
+        )
+        return
+
+    try:
+        b64 = data_url.split(",", 1)[-1]
+        img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+        res = predict_fen(img, output_type="full")
+        placement = res["fen"]
+        castling = infer_castling_from_placement(placement)
+        full_fen = f"{placement} w {castling} - 0 1"
+        send_message(
+            {
+                "scanResult": {
+                    "requestId": request_id,
+                    "fen": full_fen,
+                    "orientation": "b" if res.get("orientation") == "black" else "w",
+                    "confidence": float(res.get("confidence", 0.0)),
+                    "detector": "chessimg2pos v2 ONNX",
+                }
+            }
+        )
+    except Exception as exc:
+        send_message({"scanError": {"requestId": request_id, "error": str(exc)}})
+
+
+def main():
+    proc = None
+    active_bin = None
+
+    def ensure_engine(override_path=None):
+        nonlocal proc, active_bin
+        target, checked = resolve_binary(override_path)
+        if not target:
+            send_message(
+                {
+                    "error": "Stockfish executable not found. Install via 'sudo apt install stockfish' or set path. Checked: "
+                    + ", ".join(checked[:4])
+                }
+            )
+            return None
+        if proc and proc.poll() is None and active_bin == target:
+            return proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+        active_bin = target
+        proc = subprocess.Popen(
+            [target],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+
+        def reader(engine_proc):
+            if engine_proc.stdout is None:
+                return
+            for line in engine_proc.stdout:
+                cleaned = line.strip()
+                if cleaned:
+                    send_message({"line": cleaned})
+
+        threading.Thread(target=reader, args=(proc,), daemon=True).start()
+        return proc
+
+    try:
+        while True:
+            msg = read_message()
+            if msg is None:
+                break
+            if msg.get("ping"):
+                found, checked = resolve_binary(msg.get("stockfishPath"))
+                if found:
+                    send_message({"pong": True, "binaryPath": found})
+                else:
+                    send_message(
+                        {
+                            "error": "Native host connected, but Stockfish binary not found. Checked: "
+                            + ", ".join(checked[:4])
+                        }
+                    )
+                continue
+            if msg.get("scanImage"):
+                handle_scan_image(msg["scanImage"], msg.get("requestId"))
+                continue
+            cmd = str(msg.get("command", "")).strip()
+            if not cmd:
+                continue
+            engine = ensure_engine(msg.get("stockfishPath"))
+            if engine and engine.stdin:
+                engine.stdin.write(cmd + "\n")
+                engine.stdin.flush()
+            if cmd == "quit":
+                break
+    finally:
+        if proc and proc.poll() is None:
+            proc.terminate()
+
+
+if __name__ == "__main__":
+    main()
+</file>
+
+<file path=".gitignore">
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+.venv/
+native-host/.venv/
+</file>
+
+<file path="README.md">
+# GambitLens — Chrome Side Panel Chess Scanner & Native Stockfish
+
+## 1. Load the Extension in Chrome (Linux / macOS / Windows)
+1. Keep this repository in a **permanent folder** (for example `~/gambitLens`). Do not delete or move the folder afterward.
+2. Open Chrome and navigate to `chrome://extensions`.
+3. Enable **Developer mode** in the top-right corner.
+4. Click **Load unpacked** and select the `extension/` folder inside this repository.
+5. Copy the generated 32-character **Extension ID** shown on the extension card.
+
+## 2. Install Local Stockfish
+- **Ubuntu / Debian / Linux Mint**: `sudo apt update && sudo apt install stockfish` (installs to `/usr/games/stockfish`)
+- **Arch / Manjaro**: `sudo pacman -S stockfish` (installs to `/usr/bin/stockfish`)
+- **Fedora**: `sudo dnf install stockfish`
+- **macOS (Homebrew)**: `brew install stockfish`
+- **Windows**: Download the official binary from stockfishchess.org and note its path.
+
+## 3. Register the Native Messaging Host
+- **Linux / macOS**: Run from the repository root, passing your Chrome Extension ID:
+  ```bash
+  bash native-host/install_macos_linux.sh YOUR_32_CHAR_EXTENSION_ID
+  ```
+- **Windows**: Run:
+  ```bat
+  native-host\install_windows.bat YOUR_32_CHAR_EXTENSION_ID
+  ```
+
+## 4. Troubleshooting on Linux
+- If Chrome ever shows `ERR_FILE_NOT_FOUND` in the Side Panel, make sure the folder was not moved/deleted and run `chmod -R a+rX extension native-host`, then click **Remove** and **Load unpacked** again in `chrome://extensions`.
+- If you use Flatpak or Snap Chrome, keep the repository inside your home directory rather than `/tmp`.
+</file>
+
+</files>

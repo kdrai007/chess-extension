@@ -100,6 +100,18 @@ let activeDepth = 18;
 let activeGeminiKey = '';
 const pvMap = new Map();
 
+const ARROW_COLORS = {
+  green: '#16A34A',
+  red: '#DC2626',
+  blue: '#2563EB',
+  amber: '#D97706',
+};
+const userArrows = new Map();
+const userHighlights = new Map();
+let rightDragFrom = null;
+let rightDragCurrent = null;
+let rightDragColor = 'green';
+
 const cropStorage = chrome.storage.session || chrome.storage.local;
 
 const evalBarEl = document.getElementById('eval-bar');
@@ -238,13 +250,81 @@ function squareCenter(square) {
   return { x: col * 100 + 50, y: row * 100 + 50 };
 }
 
+function getArrowColorFromEvent(e) {
+  if (e.shiftKey) return 'red';
+  if (e.altKey) return 'blue';
+  if (e.ctrlKey || e.metaKey) return 'amber';
+  return 'green';
+}
+
+function squareFromClientPoint(clientX, clientY) {
+  const rect = boardGridEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) {
+    return null;
+  }
+  const visualCol = Math.min(7, Math.max(0, Math.floor(((clientX - rect.left) / rect.width) * 8)));
+  const visualRow = Math.min(7, Math.max(0, Math.floor(((clientY - rect.top) / rect.height) * 8)));
+  const c = orientation === 'w' ? visualCol : 7 - visualCol;
+  const r = orientation === 'w' ? visualRow : 7 - visualRow;
+  return FILES[c] + RANKS[r];
+}
+
+function clearUserAnnotations(shouldRender = true) {
+  const hadAny = userArrows.size > 0 || userHighlights.size > 0 || rightDragFrom !== null;
+  userArrows.clear();
+  userHighlights.clear();
+  rightDragFrom = null;
+  rightDragCurrent = null;
+  if (hadAny && shouldRender) {
+    renderBoardArrows();
+  }
+}
+
+function toggleUserHighlight(sq, color) {
+  if (userHighlights.get(sq) === color) {
+    userHighlights.delete(sq);
+  } else {
+    userHighlights.set(sq, color);
+  }
+}
+
+function toggleUserArrow(from, to, color) {
+  const key = from + '->' + to;
+  const existing = userArrows.get(key);
+  if (existing && existing.color === color) {
+    userArrows.delete(key);
+  } else {
+    userArrows.set(key, { from, to, color });
+  }
+}
+
+function buildArrowLineMarkup(from, to, stroke, opacity, width, markerId) {
+  const p1 = squareCenter(from);
+  const p2 = squareCenter(to);
+  if (!p1 || !p2) return '';
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const shorten = 22;
+  const x2 = p2.x - (dx / len) * shorten;
+  const y2 = p2.y - (dy / len) * shorten;
+  return (
+    '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + x2 + '" y2="' + y2 +
+    '" stroke="' + stroke +
+    '" stroke-opacity="' + opacity +
+    '" stroke-width="' + width +
+    '" stroke-linecap="round" marker-end="url(#' + markerId + ')"/>'
+  );
+}
+
 function renderBoardArrows() {
   if (editMode) {
     boardArrowsEl.innerHTML = '';
     return;
   }
   const sorted = Array.from(pvMap.values()).sort((a, b) => a.multipv - b.multipv);
-  const arrows = sorted
+  const engineArrows = sorted
     .slice(0, DEFAULT_MULTIPV)
     .map((line, index) => {
       const firstMove = (line.pv || '').split(' ')[0] || '';
@@ -257,7 +337,8 @@ function renderBoardArrows() {
     })
     .filter(Boolean);
 
-  if (arrows.length === 0) {
+  const hasPreview = Boolean(rightDragFrom && rightDragCurrent);
+  if (engineArrows.length === 0 && userArrows.size === 0 && userHighlights.size === 0 && !hasPreview) {
     boardArrowsEl.innerHTML = '';
     return;
   }
@@ -269,27 +350,73 @@ function renderBoardArrows() {
     '</marker>' +
     '<marker id="arrow-head-secondary" markerWidth="4.2" markerHeight="4.2" refX="2.7" refY="2.1" orient="auto">' +
     '<polygon points="0 0, 4.2 2.1, 0 4.2" fill="#0F766E" fill-opacity="0.48"/>' +
-    '</marker>' +
-    '</defs>';
+    '</marker>';
 
-  for (const arrow of arrows) {
-    const p1 = squareCenter(arrow.from);
-    const p2 = squareCenter(arrow.to);
-    if (!p1 || !p2) continue;
-    const dx = p2.x - p1.x;
-    const dy = p2.y - p1.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const shorten = 22;
-    const x2 = p2.x - (dx / len) * shorten;
-    const y2 = p2.y - (dy / len) * shorten;
+  for (const [name, hex] of Object.entries(ARROW_COLORS)) {
     svgMarkup +=
-      '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + x2 + '" y2="' + y2 +
-      '" stroke="' + (arrow.primary ? '#1E40AF' : '#0F766E') +
-      '" stroke-opacity="' + (arrow.primary ? '0.82' : '0.45') +
-      '" stroke-width="' + (arrow.primary ? '15' : '11') +
-      '" stroke-linecap="round" marker-end="url(#' +
-      (arrow.primary ? 'arrow-head-primary' : 'arrow-head-secondary') + ')"/>';
+      '<marker id="user-head-' + name + '" markerWidth="4.2" markerHeight="4.2" refX="2.7" refY="2.1" orient="auto">' +
+      '<polygon points="0 0, 4.2 2.1, 0 4.2" fill="' + hex + '" fill-opacity="0.86"/>' +
+      '</marker>' +
+      '<marker id="user-preview-' + name + '" markerWidth="4.2" markerHeight="4.2" refX="2.7" refY="2.1" orient="auto">' +
+      '<polygon points="0 0, 4.2 2.1, 0 4.2" fill="' + hex + '" fill-opacity="0.52"/>' +
+      '</marker>';
   }
+  svgMarkup += '</defs>';
+
+  for (const [sq, color] of userHighlights.entries()) {
+    const c = squareCenter(sq);
+    const hex = ARROW_COLORS[color] || ARROW_COLORS.green;
+    if (!c) continue;
+    svgMarkup +=
+      '<circle cx="' + c.x + '" cy="' + c.y + '" r="41" fill="none" stroke="' + hex +
+      '" stroke-width="6.5" stroke-opacity="0.78"/>';
+  }
+
+  for (const arrow of engineArrows) {
+    svgMarkup += buildArrowLineMarkup(
+      arrow.from,
+      arrow.to,
+      arrow.primary ? '#1E40AF' : '#0F766E',
+      arrow.primary ? '0.82' : '0.45',
+      arrow.primary ? '15' : '11',
+      arrow.primary ? 'arrow-head-primary' : 'arrow-head-secondary'
+    );
+  }
+
+  for (const arrow of userArrows.values()) {
+    const hex = ARROW_COLORS[arrow.color] || ARROW_COLORS.green;
+    svgMarkup += buildArrowLineMarkup(
+      arrow.from,
+      arrow.to,
+      hex,
+      '0.84',
+      '14',
+      'user-head-' + (ARROW_COLORS[arrow.color] ? arrow.color : 'green')
+    );
+  }
+
+  if (hasPreview) {
+    const cname = ARROW_COLORS[rightDragColor] ? rightDragColor : 'green';
+    const hex = ARROW_COLORS[cname];
+    if (rightDragCurrent === rightDragFrom) {
+      const c = squareCenter(rightDragFrom);
+      if (c) {
+        svgMarkup +=
+          '<circle cx="' + c.x + '" cy="' + c.y + '" r="41" fill="none" stroke="' + hex +
+          '" stroke-width="6.5" stroke-opacity="0.52"/>';
+      }
+    } else {
+      svgMarkup += buildArrowLineMarkup(
+        rightDragFrom,
+        rightDragCurrent,
+        hex,
+        '0.52',
+        '14',
+        'user-preview-' + cname
+      );
+    }
+  }
+
   boardArrowsEl.innerHTML = svgMarkup;
 }
 
@@ -373,6 +500,7 @@ function executeMoveSequence(uciList) {
   plyIndex = moveHistory.length;
   selectedSquare = null;
   dragFrom = null;
+  clearUserAnnotations(false);
   renderBoard();
   startAnalysis();
   return true;
@@ -395,6 +523,7 @@ function executeMove(fromSq, toSq, promotion) {
   plyIndex = moveHistory.length;
   selectedSquare = null;
   dragFrom = null;
+  clearUserAnnotations(false);
   renderBoard();
   startAnalysis();
   return true;
@@ -580,6 +709,7 @@ function jumpToPly(targetPly) {
   const clamped = Math.max(0, Math.min(moveHistory.length, targetPly));
   plyIndex = clamped;
   selectedSquare = null;
+  clearUserAnnotations(false);
   const targetFen = clamped === 0 ? rootFen : moveHistory[clamped - 1].fen;
   game.load(targetFen);
   renderBoard();
@@ -612,6 +742,7 @@ function buildEditorPalette() {
 function setEditMode(active) {
   editMode = active;
   selectedSquare = null;
+  clearUserAnnotations(false);
   btnEdit.classList.toggle('active', active);
   editorPanelEl.classList.toggle('hidden', !active);
   if (active) {
@@ -921,6 +1052,7 @@ function applyScannedData(data) {
 
   orientation = data.orientation || 'w';
   selectedSquare = null;
+  clearUserAnnotations(false);
   statusSubtitle.textContent = (data.site || 'Web') + ' · ' + (data.detector || 'Scanned');
   renderBoard();
   if (game.findKing('w') && game.findKing('b')) {
@@ -1392,6 +1524,11 @@ document.addEventListener('keydown', (e) => {
       setEditMode(false);
       return;
     }
+    if (userArrows.size > 0 || userHighlights.size > 0 || rightDragFrom) {
+      e.preventDefault();
+      clearUserAnnotations(true);
+      return;
+    }
   }
 
   const active = document.activeElement;
@@ -1469,6 +1606,63 @@ document.addEventListener('paste', (e) => {
       reader.readAsDataURL(file);
       return;
     }
+  }
+});
+
+boardEl.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+});
+
+boardEl.addEventListener('mousedown', (e) => {
+  if (editMode || !promoPickerEl.classList.contains('hidden')) return;
+  if (e.button === 2) {
+    e.preventDefault();
+    const sq = squareFromClientPoint(e.clientX, e.clientY);
+    if (!sq) return;
+    rightDragFrom = sq;
+    rightDragCurrent = sq;
+    rightDragColor = getArrowColorFromEvent(e);
+    renderBoardArrows();
+  } else if (e.button === 0) {
+    if (userArrows.size > 0 || userHighlights.size > 0) {
+      clearUserAnnotations(true);
+    }
+  }
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (!rightDragFrom) return;
+  const sq = squareFromClientPoint(e.clientX, e.clientY);
+  const nextColor = getArrowColorFromEvent(e);
+  if (sq !== rightDragCurrent || nextColor !== rightDragColor) {
+    rightDragCurrent = sq;
+    rightDragColor = nextColor;
+    renderBoardArrows();
+  }
+});
+
+window.addEventListener('mouseup', (e) => {
+  if (!rightDragFrom || e.button !== 2) return;
+  const fromSq = rightDragFrom;
+  const toSq = squareFromClientPoint(e.clientX, e.clientY) || rightDragCurrent;
+  const color = getArrowColorFromEvent(e);
+  rightDragFrom = null;
+  rightDragCurrent = null;
+  if (fromSq && toSq) {
+    if (fromSq === toSq) {
+      toggleUserHighlight(fromSq, color);
+    } else {
+      toggleUserArrow(fromSq, toSq, color);
+    }
+  }
+  renderBoardArrows();
+});
+
+window.addEventListener('blur', () => {
+  if (rightDragFrom) {
+    rightDragFrom = null;
+    rightDragCurrent = null;
+    renderBoardArrows();
   }
 });
 
